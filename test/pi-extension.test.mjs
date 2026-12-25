@@ -26,6 +26,8 @@ function repo(withAtlas) {
   if (withAtlas) {
     fs.mkdirSync(path.join(dir, ".atlas"));
     fs.writeFileSync(path.join(dir, ".atlas", "model.json"), JSON.stringify({ name: "t", root: { id: "w", kind: "world", name: "t", children: [{ id: "g", name: "Code", paths: ["**"] }] } }));
+    fs.mkdirSync(path.join(dir, ".git", "atlas"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".git", "atlas", "enabled"), ""); // as /atlas leaves it
   }
   return dir;
 }
@@ -63,6 +65,7 @@ test("a turn that edits a file is recorded under refs/atlas, labelled with the t
   assert.equal(rest.length, 0);
   assert.equal(t.prompt, "/skill:atlas refresh");
   assert.equal(t.session, "s1");
+  assert.equal(t.agent, "Pi"); // the page names the turns row after it
   assert.notEqual(t.a, t.b);
   assert.equal(git(dir, "rev-parse", `refs/atlas/turns/${t.id}/b`), t.b);
   assert.match(git(dir, "diff", "--stat", t.a, t.b), /a\.js/);

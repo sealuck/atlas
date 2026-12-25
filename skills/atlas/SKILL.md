@@ -11,7 +11,7 @@ box in place, arrows attach to the deepest open box, and arrows leaving an open 
 its border. Hovering shows one line. Your job is the **meaning**. The builder works out the **facts**.
 
 Files in this skill's folder (the base directory shown when this skill loads):
-- `build.mjs`: scans the repo (JS/TS, Java/Kotlin, Python, C/C++, Go, and Apex classes/triggers and Lightning Web
+- `build.mjs`: scans the repo (JS/TS, Java/Kotlin/Groovy, Python, C/C++, Go, Rust, PHP, Elixir, C#, and Apex classes/triggers and Lightning Web
   Components for Salesforce DX), places every file in your groups, derives arrows
   from real imports, detects outside services, and writes `atlas.html` + `index.json` beside the model.
 - `viewer.html`: the page. **Don't restyle or edit it** for a single repo.
@@ -41,9 +41,12 @@ Files in this skill's folder (the base directory shown when this skill loads):
    - **Quiet:** mark a utility hub that everything imports (`shared`, `utils`) `"quiet": true` so it doesn't
      tangle the map.
    - **Tables:** mark the datastore `"tables": true`. The builder reads Drizzle, JPA `@Entity`, SQL
-     `CREATE TABLE` and Prisma, puts each table inside it (with columns, PK/FK and foreign-key arrows), and
+     `CREATE TABLE`, Prisma and Ecto, puts each table inside it (with columns, PK/FK and foreign-key arrows), and
      links the code that uses each table. If the datastore also owns files, they move into a "Schema code" box.
    - **Notes:** a ≤10-word line for each file that has no opening comment (the build lists them).
+     The build takes a file's summary from an `@description` / `@file` / `@fileoverview` tag first, else its opening
+     comment, skipping legal banners (copyright, confidential, licence text) and tool directives (`eslint-disable`…).
+     If a project-specific header still shows up as summaries, set `"summaryIgnore"` to a regex that matches it.
      Write all of them for repos under ~150 files. For bigger repos, cover the containers people will open first.
 4. **Build and check:**
    ```
@@ -52,11 +55,25 @@ Files in this skill's folder (the base directory shown when this skill loads):
    Repeat until **0 unplaced** and no warnings you can't explain. Read the `connections` list. It should
    tell the story you meant: frontend → server → database, jobs → outside services. If a group connects to
    everything, split it or make it quiet. If it connects to nothing, merge it.
-5. **Publish** `<repo>/.atlas/atlas.html` (as index.html, plus `diffs.json` and `source.json` if written) as a private artifact titled "<Name> atlas", if an artifact publishing
-   tool is available (republish to the same artifact on refresh). Otherwise give the person the file path to
-   open in a browser.
+5. **Publish**, unless the model says `"publish": false` or the person asked for a local-only map (`/atlas local`,
+   "don't publish", "keep it local"). In that case set `"publish": false` in the model so later runs remember it,
+   skip this step, and give the file path to `<repo>/.atlas/atlas.html` instead. To publish, build the shared copy,
+   which leaves out the repo's local path:
+   ```
+   node <skill dir>/build.mjs <repo>/.atlas/model.json --share --out <repo>/.atlas/share/atlas.html
+   ```
+   Then publish `<repo>/.atlas/share/atlas.html` (as index.html, plus `diffs.json` and `source.json` from the same
+   folder if written) as a private artifact titled "<Name> atlas", if an artifact publishing tool is available
+   (republish to the same artifact on refresh). Otherwise give the person the path to the local `atlas.html`. A published
+   page carries the code for Ask, the diffs and the Claude-row prompts: say so the first time you publish for a repo.
 6. **Reply in three lines or fewer:** the link, the top level in one sentence, and anything you couldn't place
    or weren't sure of. No walkthrough. The page is the explanation.
+
+**Live:** when the person asks for `/atlas live`, a live map, or a page that updates as they work, run
+`node <skill dir>/serve.mjs <repo>` in the background (after a build, if there's no `atlas.html` yet) and give them
+the URL it prints, in one line. It serves `<repo>/.atlas` on 127.0.0.1 only, rebuilds a moment after files change
+(`.git`, `.atlas`, `node_modules` and build folders ignored), and open pages reload keeping their open boxes and view.
+It never publishes. `--no-build` only reloads when something else rebuilds the page; `--port N` picks the port.
 
 **History:** the build also reads the last 100 commits (first parent) unless `--no-history`; change the range
 with `--commits N` or `--since YYYY-MM-DD`. The page gets a timeline: pick a commit or drag across a range to
@@ -69,12 +86,16 @@ Publish `diffs.json` together with the page. **Code for Ask:** the build also wr
 with `--no-source` or set `"source": false` in the model. Files the model excludes (tests, styles) count as "off the map".
 
 **Claude turns:** the plugin's hook (`hooks/hooks.json` → `turn-hook.mjs`) records what each Claude turn changes in
-repos that have `.atlas/model.json`: a snapshot of the working tree when the person sends a prompt and when Claude
+repos that have `.atlas/model.json` and where a build has run in this clone (it leaves `.git/atlas/enabled`; a
+cloned repo that ships its own model stays untouched until then): a snapshot of the working tree when the person sends a prompt and when Claude
 stops, kept as git trees under `refs/atlas/turns/`, with the prompt in `.git/atlas/turns.jsonl` (inside `.git`, so
 never committed or pushed). The build shows them as a second, purple row above the commits, and the hook rebuilds the
 page after any turn that changed files or moved HEAD. Turns that changed nothing are skipped. Publishing still only
-happens when `/atlas` runs. In Pi, the package's extension (`extensions/atlas.ts`) runs the same hook, and the skill
-is `/skill:atlas`.
+happens when `/atlas` runs. `"turns": false` in the model, or `git config atlas.turns false` in a clone, turns
+recording off: the hook keeps no snapshot or prompt, and the page shows no turns. If the person asks to stop
+recording turns or prompts, set `"turns": false` in the model. Never drop it when you rewrite the model later. In Pi, the package's extension (`extensions/atlas.ts`) runs the same hook, and the skill
+is `/skill:atlas`. In OpenCode, the plugin (`extensions/opencode.ts`, linked into `~/.config/opencode/plugins/`)
+runs the same hook, and this skill is loaded by name from `~/.config/opencode/skills/`.
 
 **Asking Claude:** right-clicking a box offers Explain / How does it connect / What's risky / Ask a question.
 The page sends Claude the map around that box (names, summaries, file paths, connections, columns), not the
@@ -94,6 +115,11 @@ Hand-placed positions live in the viewer's browser storage. Rebuilding never mov
   "includeRoots": ["include", "src"],  // optional, C/C++: where <angle> includes are looked up
   "open": ["world"],                   // keep as is: the page starts at the top level
   "theme": "auto",                     // optional default: auto | light | dark | pastel | blueprint | neon (readers can switch)
+  "summaryIgnore": "^Generated by",     // optional regex (case-insensitive): comments never to use as file summaries
+  "publish": true,                     // optional: false keeps the page local (/atlas gives the file path, never publishes)
+  "turns": false,                      // optional: false stops recording Claude turns and hides them from the page; keep it
+  "editorUrl": "vscode://file/{path}:{line}", // optional: the diff card's editor link ({path} = absolute file path,
+                                       // {line} = first changed line); "" hides the button and keeps the local path out of the page
   "root": { "id": "world", "kind": "world", "name": "Shelf", "children": [
     { "id": "members", "kind": "actor", "name": "Members", "summary": "People borrowing and lending books" },
     { "id": "shelf", "kind": "system", "name": "Shelf", "summary": "Neighbours lend each other books", "children": [
@@ -117,6 +143,10 @@ Hand-placed positions live in the viewer's browser storage. Rebuilding never mov
 }
 ```
 
+**Editor link:** the diff card's "Open in editor" button follows `"editorUrl"` (default VS Code; e.g.
+`"idea://open?file={path}&line={line}"` for JetBrains). The default puts the repo's absolute local path in the
+page. For a page that will be published or shared, set `"editorUrl": ""`: the button goes away and so does the path.
+
 Kinds: `world` (the canvas), `actor`, `system`, `container`, `group` (default below containers), `datastore`,
 `outside`, `external`. Files are added automatically. Java/Kotlin package globs use dots:
 `"packages": ["software.amazon.awssdk.*"]`. Go
@@ -134,6 +164,52 @@ with `"packages": ["linux"]`. Headers are boxes of their own: mark a utility hea
 **Go:** `go.mod` (one or several) turns import paths into repo folders. A file links to the files of an
 imported package that declare the names it uses, and to files of its own package whose top-level names it uses.
 `vendor/` and `testdata/` are always skipped; add `"**/*_test.go"` to `exclude` to leave tests off the map.
+
+**Rust:** each `Cargo.toml` with a `[package]` is one crate, and `src/a/b.rs` or `src/a/b/mod.rs` is the module
+`a::b`. `use` trees and `crate::` / `super::` / `self::` paths become arrows to the deepest module file on the path,
+across workspace crates too (`pub use x::*` is followed). `mod` lines make no arrow. Outside crates are named as the
+code writes them, with underscores: `"packages": ["aws_sdk_*", "reqwest"]`. With `"tables": true`, a SeaORM entity
+links to its `table_name`, and SQL in a string (`FROM orders`) links to that table. Not read: `#[path]`, modules made
+by macros, and a `[lib]` or `[[bin]]` with its own name or path. Good `exclude` entries: `"**/benches/**"`.
+
+**PHP:** classes, interfaces, traits and enums are found by the name they declare, so PSR-4, classmaps and WordPress's
+`class-foo.php` all resolve without `composer.json`. A file links to the ones it names: on `use` lines, by bare name inside
+its own namespace, relative to an imported namespace (`Models\Order`), and fully qualified (`\App\Models\Order`). Case
+is ignored, as PHP does, and a file with several `namespace` blocks is read block by block.
+`require` / `include` of a path in a string links to that file, looked up beside the including file and then in the folders
+above it. Outside classes are named as the code writes them, backslashes doubled in JSON: `"packages": ["Stripe\\**", "WP_*"]`.
+With or without a leading backslash, a name counts where the code can only mean a class (`new WP_Error()`, `extends
+WC_Payment_Gateway`, `\WC_Order $order`), so the constant `\WP_DEBUG` and the call `\Stripe\boot()` don't.
+`vendor/` is always skipped. Not read: `use function` / `use const`, class names built at run time (`new $class`), and
+tables created in PHP strings. Templates rendered by path without `include` need a `links` entry.
+
+**Elixir:** a module is found by its `defmodule`, not its path. `alias` (with `{…}` and `as:`), `import`, `use`,
+`%Struct{}` and `Mod.fun` become arrows to the file that defines the module. Strings, comments and docs make no
+arrow. In HEEx, `.heex` files and `~H`, remote components (`<MyAppWeb.Nav.bar>`) and `{…}` code count, and a module
+links to its colocated `.html.heex` and to what `embed_templates` names. `<.local>` components come in through `use`,
+so mark the `MyAppWeb` module `"quiet": true`. Outside packages are named by their root module:
+`"packages": ["Stripe", "Oban"]`. With `"tables": true`, Ecto `schema "t"` blocks and the migrations (replayed in
+order: create, alter, add, remove, rename, drop; `def down` skipped) are the tables, and code that names a schema
+module links to its table. A file summary comes from its `@moduledoc`. Good `exclude` entries: `"test/**"`,
+`"config/**"`.
+
+**C#:** a type is found by its declaration (class, struct, interface, record, enum, delegate), by namespace, not by
+path, and `Result` and `Result<T>` are told apart. A file links to a type it names in its own namespace or one above it,
+through `using` (read from the namespace it sits in), `using static` and aliases, through global usings (`global using`
+in the project's code, `<Using>` in its `.csproj` and in the nearest `Directory.Build.props`; a file's project is the
+nearest folder with a `.csproj`), and by qualified name. `[Audit]` finds `AuditAttribute`. A partial type links every
+file it is written in; a `file class` links none. An extension method call (`services.AddShop()`) links to the file
+that declares it, when the caller imports its namespace and the argument count fits. Comments, docs, strings and all but
+the first branch of an `#if` make no arrow; the code in an interpolated string does. A member, a variable or a property
+named like a type (`Status Status`) is told from the type where the code shows which it is. A namespace is the repo's
+when it is under a project's name or `<RootNamespace>`; any other `using`, and a fully qualified name the repo doesn't
+declare (`new Stripe.ChargeService()`), is outside, named as written: `"packages": ["Amazon.*", "StackExchange.Redis*"]`.
+With `"tables": true`, raw SQL in strings (`FROM entities`, `[dbo].[users]`) links to tables from `.sql` migrations. A
+file summary comes from the first `/// <summary>` (or `/** <summary> */`). A `bin/` or `obj/` folder beside a `.csproj`
+is skipped. Not read: razor/cshtml, source generators, EF Core mappings (`[Table]`, `ToTable`), lowercase SQL, C# 14
+`extension` blocks, attributes on lambdas, methods called bare through a `global using static`, and nested types
+reached through a base class. With no `.csproj` at all, a namespace that holds one of the repo's types counts as the
+repo's. Good `exclude` entries: `"**/*.Designer.cs"`, `"**/*.g.cs"`.
 
 **Salesforce DX:** each package directory in `sfdx-project.json` (`force-app`, `2gp-packages/<name>`, …) is one
 Apex namespace. A class links to the classes in its own namespace whose names it uses. LWC `c/…` and

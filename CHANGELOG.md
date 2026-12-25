@@ -3,6 +3,84 @@
 Atlas follows the `version` in `.claude-plugin/plugin.json`. Claude Code uses it to decide whether there's an
 update, so raise it with every release (see "Releasing" in the README).
 
+## Unreleased
+
+## 0.8.0 - 2026-12-23
+
+- **Elixir.** Arrows from `alias`, `import`, `use`, `require`, `%Struct{}` and `Mod.fun()`, matched to each
+  `defmodule` (nested modules included), with names in strings, docs, comments and `quote` blocks skipped. HEEx
+  remote components count, and templates expand names through the aliases of the module that renders them. Ecto
+  schemas and migrations become tables (multi-line `create table(...)`, `timestamps()` options, several schemas on
+  one table), and summaries come from `@moduledoc`. (#45, by abhisharma2)
+- **C#.** Arrows from type names, matched to each declaration by namespace and generic arity: the file's own
+  namespace and the ones around it, `using` lines in the order C# reads them (a using inside a namespace block comes
+  before the namespaces around it), `using static`, aliases, global usings (in code, `<Using>` in the `.csproj` and
+  `Directory.Build.props`), qualified names, `[Audit]` → `AuditAttribute`, and extension method calls. Raw SQL in
+  C# strings links to tables, and summaries come from `/// <summary>`. (#52, by abhisharma2)
+- **Fix:** a Python, Java or Kotlin import with something after it on the line (`import app.a  # noqa`,
+  `import a.B; // why`, `import app.c; app.c.go()`, Kotlin's `import a.B as C`) makes its arrow again; it was
+  dropped without a warning. (#54, #55, by rafiferdos)
+
+## 0.7.0 - 2026-12-19
+
+- **`/flow`: one path through the code, step by step.** A second skill follows one real input (a request, a button
+  press, a job) through the code and draws it as a node graph: stages with the function bodies behind them, numbered
+  calls and replies with the payload each carries, ← → stepping with the data moving, missing pieces as dashed boxes,
+  draggable boxes. Function bodies come from Java, Kotlin, JS/TS, Python, Go, Rust and other brace languages, with
+  secrets masked. Atlas boxes a flow passes through get a *flow* badge and an *Open flow* menu item, marked *old* when
+  a function under the flow changes. `/flow` alone lists your flows and which are out of date. See "Flows" in the
+  README.
+- **Live atlas.** `/atlas live` (`skills/atlas/serve.mjs`) serves the page on 127.0.0.1, rebuilds it when files
+  change, and the open page reloads with the same boxes open and the same view. Only `.atlas/` is served.
+- **PHP** (#44, by epeicher). Classes, interfaces, traits and enums are found by the name they declare, so PSR-4,
+  classmaps and WordPress `class-foo.php` files resolve without `composer.json`. Arrows come from `use` lines, names
+  in the same namespace, fully qualified names and `require` / `include` paths. Class docblocks and WordPress plugin
+  headers become summaries. Outside classes such as `WP_*` and `Stripe\**` reach outside services.
+- **OpenCode** (#27, by kanalia7355). The atlas skill and a plugin that records OpenCode's turns on the second row.
+  Ported to OpenCode's V2 plugin API (#32, by LoyVanBeek), and sessions are marked open before the lookup (#35,
+  by shiwng).
+- **Groovy** (#39, by vpatel85). `.groovy` files get arrows the way Java and Kotlin do.
+- **Tables from code** (#34, by marospekarik). `CREATE TABLE` in JS and Python strings becomes a table, and raw SQL
+  in those files (`FROM loans`) links them to it.
+- **Files come from git** (#33, by marospekarik). In a git repo, `.gitignore` decides what's build output, so a
+  tracked `scripts/build/` folder is mapped.
+- **`jsconfig.json` aliases** (#43, by epeicher). A JavaScript project's path aliases resolve like `tsconfig.json`'s.
+- **Turning off the Claude row** (#37). Set `"turns": false` in `.atlas/model.json` (shared with the repo) or run
+  `git config atlas.turns false` (one clone, or `--global`) and the hook stops keeping snapshots and prompts. The page
+  shows no turns. Plugin updates keep the setting.
+- **Contributors in the README.** Everyone whose pull request was merged, with their PRs.
+- **Fix:** turns are recorded in repos that ignore the whole `.atlas` folder (#36, by stevenw1).
+- **Fix:** a turn that changed a file without changing its size, in the same second as the last commit or `git add`,
+  is recorded again. It could be dropped when the turn ended in a later second (#29).
+- Secret masking moved to `skills/atlas/redact.mjs`, shared by both builders.
+
+## 0.6.0 - 2026-12-12
+
+- **Rust** (#17, by zdcthomas). `.rs` files get arrows from real `use` trees and `crate::` / `super::` / `self::` paths, with one module
+  index per Cargo package, across workspace crates and through `pub use x::*`. Outside crates match `detect.packages`
+  by the name the code uses (`aws_sdk_s3`). SeaORM entities and SQL in strings link Rust code to tables. Opening
+  `//!` comments become file summaries.
+- **Better file summaries** (#3). Legal banners are skipped whatever their first word (`ACME CONFIDENTIAL … Copyright
+  (c) …`), and so are tool directives (`eslint-disable`, `deno-lint-ignore-file`) and `=====` rules. An `@description`,
+  `@file` or `@fileoverview` tag wins over the plain comment. `"summaryIgnore"` in the model drops anything
+  project-specific. A description that credits ported code mid-sentence is kept.
+- **The turns row is named after the agent:** "Claude", "Pi", or "Agents" when turns come from more than one
+  (suggested by codeslinger in #12).
+- **Contributing:** tests run on every pull request, and there's a CONTRIBUTING guide with issue and PR templates.
+
+## 0.5.0 - 2026-12-11
+
+- **Turns are recorded only where you ran `/atlas`.** The hook used to act in any repo with `.atlas/model.json`,
+  including one you'd just cloned that shipped its own. Now a build leaves `.git/atlas/enabled` (git never clones
+  it), and the hook does nothing without it. **After updating, run `/atlas` once in each repo** to keep its Claude row.
+- **Keep it local.** `/atlas local`, or `"publish": false` in the model, skips publishing and gives you the file path.
+- **Published pages leave out your local path.** `/atlas` publishes a copy built with `--share`: no repo path and no
+  editor button.
+- **Editor link** (#16, reported by sebastientaggart). The diff card's "Open in editor" button follows `"editorUrl"` in
+  the model (default `vscode://file/{path}:{line}`). `""` hides the button and leaves the local path out of the page.
+- **Fix:** "Copy git command" quotes file names, so a file named like `x;curl …|sh;.ts` can't run a command
+  when you paste it into a terminal.
+
 ## 0.4.0 - 2026-12-11
 
 - **Go** (#13, by icholy). Imports resolve through `go.mod` (one or several), and a file links to the files that
