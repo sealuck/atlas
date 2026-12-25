@@ -5,11 +5,13 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-for f in "$root"/skills/atlas/*.mjs "$root"/demo/*.mjs; do node --check "$f"; done
+for f in "$root"/skills/atlas/*.mjs "$root"/skills/atlas/{flow,codex}/*.mjs "$root"/skills/flow/*.mjs "$root"/demo/*.mjs; do node --check "$f"; done
 
+repo="$root"
+if command -v cygpath >/dev/null 2>&1; then repo="$(cygpath -m "$root")"; fi
 mkdir -p "$tmp/.atlas"
 cat > "$tmp/.atlas/model.json" <<JSON
-{"name":"atlas-self","repo":"$root","root":{"id":"w","kind":"world","name":"atlas","children":[
+{"name":"atlas-self","repo":"$repo","root":{"id":"w","kind":"world","name":"atlas","children":[
   {"id":"skill","name":"Skill","paths":["skills/**"]},
   {"id":"demo","name":"Demo","paths":["demo/**"]}]}}
 JSON

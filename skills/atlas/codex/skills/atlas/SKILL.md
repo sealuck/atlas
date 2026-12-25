@@ -1,6 +1,6 @@
 ---
 name: atlas
-description: Create or refresh an interactive local architecture map of a Git checkout. Use Atlas to explore nested components, imports, database tables, commit history, and Codex turn diffs.
+description: Create, watch or refresh an interactive local architecture map of a Git checkout. Use Atlas to explore nested components, imports, database tables, commit history, and Codex turn diffs.
 ---
 
 # Atlas for Codex
@@ -50,6 +50,15 @@ set `"view": "folders"` at the top level of the local model and rebuild. Keep
 the existing group definitions so the user can switch between views. To inspect
 a dependency, select a box and hover over the connected box.
 
-Installed, trusted hooks record start and stop snapshots only in checkouts with
-a model. They rebuild after file changes or Git history changes. The first map
-can be created even if the user hasn't reviewed the hooks.
+Use `node "$atlas" live "$repo" --port 8123` to rebuild on saves. Keep the
+server running while the user explores. The map reloads with the current view.
+When a Flow badge says "old", inspect changed code before rebuilding the flow
+with `node "$atlas" flow "$repo" <id>`. See [Flow](../flow/SKILL.md) for the
+format. Flow pages contain their cited snippets even with map source export off.
+
+A successful manual build or Live start enables this checkout via
+`.git/atlas/enabled`. A model alone does not enable recording. Only trusted,
+installed hooks can capture Codex turns. To skip snapshots and prompt labels,
+set `"turns": false` in the model or use `git config --local atlas.turns false`
+in that checkout. This leaves existing history on disk. Do not enable hooks
+or publish generated pages on behalf of a reader asking for a local map.

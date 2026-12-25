@@ -72,3 +72,14 @@ test("same-named packages under separate src roots resolve within their own proj
     "outside.py -> b/src/pkg/queue.py",
   ]));
 });
+
+test("a plain import with something after it on the line makes an arrow", () => {
+  const edges = edgesOf({
+    "app/main.py": "import app.a  # noqa: F401\nimport app.b as b # the second one\nimport app.c; app.c.go()\nimport app.d\n",
+    "app/a.py": "",
+    "app/b.py": "",
+    "app/c.py": "",
+    "app/d.py": "",
+  });
+  for (const m of ["a", "b", "c", "d"]) assert.ok(edges.has(`app/main.py -> app/${m}.py`), `main -> ${m}: ${[...edges]}`);
+});
