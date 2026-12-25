@@ -13,11 +13,15 @@ function setup(t, children = [{ id: "code", paths: ["**"] }]) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-go-"));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const repo = path.join(temp, "repo");
-  fs.cpSync(fixture, repo, { recursive: true });
+
   const put = (f, s) => {
     fs.mkdirSync(path.dirname(path.join(repo, f)), { recursive: true });
     fs.writeFileSync(path.join(repo, f), s);
   };
+  for (const rel of fs.readdirSync(fixture, { recursive: true })) {
+    const file = path.join(fixture, rel);
+    if (fs.statSync(file).isFile()) put(rel, fs.readFileSync(file));
+  }
   const run = (...args) => {
     const model = path.join(temp, "model.json"), out = path.join(temp, "atlas.html");
     fs.writeFileSync(model, JSON.stringify({ repo, name: "Go fixture", root: { id: "world", children } }));

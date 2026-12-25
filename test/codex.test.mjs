@@ -33,9 +33,10 @@ async function fixture(t) {
   return repo;
 }
 
-async function mapped(repo) {
+async function mapped(repo, build = true) {
   await command("init", repo);
   fs.writeFileSync(path.join(repo, ".atlas/model.json"), JSON.stringify(model));
+  if (build) await command("build", repo);
 }
 
 async function event(repo, hook_event_name, ids = {}) {
@@ -56,7 +57,7 @@ test("unmapped checkouts and unchanged turns stay quiet", async t => {
   await event(repo, "Stop");
   assert.ok(!fs.existsSync(path.join(repo, ".atlas")));
   assert.ok(!fs.existsSync(path.join(repo, ".git/atlas")));
-  await mapped(repo);
+  await mapped(repo, false);
   await command("init", repo);
   assert.equal(read(path.join(repo, ".atlas/.gitignore")), "*\n");
   assert.equal(await git(repo, "status", "--porcelain"), "");
@@ -97,6 +98,37 @@ test("records overlapping turns, preserves staging, and ignores preexisting edit
   assert.ok(fs.existsSync(path.join(repo, ".atlas/diffs.json")));
 });
 
+test("Codex rebuilds C++ and Python dependencies and records the changed edges", async t => {
+  const repo = await fixture(t);
+  await mapped(repo);
+  const write = (file, text) => fs.writeFileSync(path.join(repo, file), text);
+  write(".atlas/model.json", JSON.stringify({ ...model, includeRoots: ["api"] }));
+  fs.mkdirSync(path.join(repo, "api"));
+  fs.mkdirSync(path.join(repo, "app/src/lib"), { recursive: true });
+  write("api/old.hpp", "");
+  write("api/new.hpp", "");
+  write("loan.cpp", "#include <old.hpp>\n");
+  write("app/src/lib/a.py", "x = 1\n");
+  write("app/src/lib/b.py", "y = 2\n");
+  write("app/src/main.py", "from lib.a import x\n");
+
+  await event(repo, "UserPromptSubmit");
+  write("loan.cpp", "#include <new.hpp>\n");
+  write("app/src/main.py", "from lib.a import x\nfrom lib.b import y\n");
+  await event(repo, "Stop");
+
+  const html = read(path.join(repo, ".atlas/atlas.html"));
+  const data = JSON.parse(html.split("const DATA=")[1].split("</script>")[0].trim().replace(/;$/, ""));
+  const added = [["f:loan.cpp", "f:api/new.hpp"], ["f:app/src/main.py", "f:app/src/lib/b.py"]];
+  assert.deepEqual(new Set(data.edges.map(e => [e.s, e.t])), new Set([
+    ...added, ["f:app/src/main.py", "f:app/src/lib/a.py"],
+  ]));
+  assert.equal(data.history.turns.length, 1);
+  const { add, del } = data.history.turns[0].edges;
+  assert.deepEqual(new Set(add), new Set(added));
+  assert.deepEqual(del, [["f:loan.cpp", "f:api/old.hpp"]]);
+});
+
 test("branch changes and same-tree commits refresh history without inventing code edits", async t => {
   const repo = await fixture(t);
   await mapped(repo);
@@ -133,7 +165,12 @@ test("viewer serves only generated artifacts on loopback", async t => {
   const atlas = path.join(repo, ".atlas");
   fs.writeFileSync(path.join(atlas, "atlas.html"), "<h1>Library</h1>");
   fs.writeFileSync(path.join(atlas, "elk.js"), "/* layout */");
-  fs.symlinkSync(path.join(repo, ".git/config"), path.join(atlas, "source.json"));
+  try { fs.symlinkSync(path.join(repo, ".git/config"), path.join(atlas, "source.json")); }
+  catch (e) {
+    if (process.platform !== "win32" || e.code !== "EPERM") throw e;
+    // Use an available Windows reparse point when file symlinks require privileges.
+    fs.symlinkSync(path.join(repo,".git"), path.join(atlas,"source.json"), "junction");
+  }
   const c = spawn(process.execPath, [cli, "serve", repo, "--port", "0"], { stdio: ["ignore", "pipe", "pipe"] });
   t.after(() => c.kill());
   const lines = createInterface({ input: c.stdout });
@@ -178,4 +215,86 @@ test("serve --open launches the browser for the printed URL", { skip: process.pl
   assert.ok(!line.done, "server should print its URL");
   for (let i = 0; i < 100 && !fs.existsSync(marker); i++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(read(marker), line.value);
+});
+
+test("Codex requires a successful local build and honours both turn opt-outs", async t => {
+  const repo = await fixture(t);
+  await mapped(repo, false);
+  const state = path.join(repo, ".git/atlas");
+  await event(repo, "UserPromptSubmit");
+  assert.equal(fs.existsSync(state), false);
+  await command("build", repo);
+  assert.ok(fs.existsSync(path.join(state, "enabled")));
+  for (const how of ["config", "model"]) {
+    await git(repo, "config", "atlas.turns", String(how === "model"));
+    if (how === "model") fs.writeFileSync(path.join(repo, ".atlas/model.json"), JSON.stringify({ ...model, turns: false }));
+    await event(repo, "UserPromptSubmit");
+    const pending = fs.readdirSync(state).find(n => n.startsWith("codex-"));
+    const before = JSON.parse(read(path.join(state, pending)));
+    assert.equal(before.tree, null);
+    assert.equal("prompt" in before, false);
+    fs.appendFileSync(path.join(repo, "loan.js"), "// change\n");
+    await event(repo, "Stop");
+    assert.equal(fs.existsSync(path.join(state, "turns.jsonl")), false);
+    assert.equal(await git(repo, "for-each-ref", "refs/atlas/turns/"), "");
+  }
+});
+
+test("Codex Live and Flow share a versioned ELK cache while changes refresh the map", { timeout: 30000 }, async t => {
+  const repo = await fixture(t);
+  await mapped(repo);
+  const dir = path.join(repo, ".atlas"), flows = path.join(dir, "flows");
+  const script = path.join(dir, "elk.js");
+  const stamp = fs.statSync(script).mtimeMs;
+  fs.mkdirSync(flows);
+  const spec = { id: "loan", title: "Loan", nodes: [
+    { id: "in", name: "Start", code: ["loan.js#L1"] }, { id: "out", name: "End", code: ["loan.js#L1"] }
+  ], edges: [{ from: "in", to: "out", label: "Read" }] };
+  const modelPath = path.join(flows, "loan.json");
+  fs.writeFileSync(modelPath, JSON.stringify({ ...spec, repo: "../../.." }));
+  await assert.rejects(command("flow", repo, "loan"), /repo override/);
+  await assert.rejects(command("flow", repo, "../loan"));
+  fs.writeFileSync(modelPath, JSON.stringify(spec));
+  await command("flow", repo, "loan");
+  assert.match((await command("flow", repo, "--status")).stdout, /current/);
+  const child = spawn(process.execPath, [cli, "live", repo], { stdio: ["ignore", "pipe", "inherit"] });
+  const controller = new AbortController();
+  try {
+    const line = await createInterface({ input: child.stdout })[Symbol.asyncIterator]().next();
+    assert.ok(!line.done);
+    const get = name => fetch(new URL(name, line.value), { signal: controller.signal });
+    const page = await get("/");
+    assert.equal(page.headers.get("cache-control"), "no-store");
+    const key = (await page.text()).match(/src="(elk\.js\?v=[^"]+)"/)[1];
+    const flow = await get("/flows/loan/index.html");
+    assert.equal(flow.headers.get("cache-control"), "no-store");
+    const html = await flow.text();
+    assert.ok(html.includes('src="../../' + key + '"'));
+    assert.doesNotMatch(html, /(?:src|href)="https?:\/\//);
+    assert.match((await get(key)).headers.get("cache-control"), /immutable/);
+    assert.equal((await get("elk.js?v=old")).headers.get("cache-control"), "no-store");
+    for (const name of ["flows/loan.json", "flows/loan/stamp.json", "model.json"])
+      assert.equal((await get(name)).status, 404);
+    const events = await get("/__atlas/events");
+    const reader = events.body.pipeThrough(new TextDecoderStream()).getReader();
+    assert.match((await reader.read()).value, /event: hello/);
+    fs.writeFileSync(path.join(repo, "loan.js"), "export const loan = 2;\n");
+    let stream = "";
+    while (!stream.includes("event: change")) {
+      const { value, done } = await reader.read();
+      assert.ok(!done);
+      stream += value;
+      assert.doesNotMatch(stream, /event: failed/);
+    }
+    assert.match(stream, /event: building/);
+    assert.equal(fs.statSync(script).mtimeMs, stamp);
+    assert.match((await command("flow", repo, "--status")).stdout, /OUT OF DATE/);
+  } finally {
+    controller.abort();
+    if (child.exitCode == null) {
+      const exited = new Promise(resolve => child.once("exit", resolve));
+      child.kill();
+      await exited;
+    }
+  }
 });

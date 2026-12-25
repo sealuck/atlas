@@ -76,15 +76,17 @@ export async function locked(dir, name, action) {
   }
 }
 
-export async function buildMap(repo, args = [], quiet = false) {
+export async function buildMap(repo, args = [], quiet = false, automatic = false) {
   const dir = initMap(repo);
   await locked(dir, "build", () => {
+    if (!fs.lstatSync(path.join(dir, "model.json")).isFile()) throw new Error("Expected an ordinary local model.json");
     const stage = fs.mkdtempSync(path.join(dir, ".build-"));
     try {
-      const result = spawnSync(process.execPath, [builder, path.join(dir, "model.json"), "--local",
+      const result = spawnSync(process.execPath, [builder, path.join(dir, "model.json"), "--local", "--staged",
         ...args, "--out", path.join(stage, "atlas.html")], { stdio: quiet ? "ignore" : "inherit" });
       if (result.status !== 0) throw result.error || new Error("Atlas build failed. Run the build command for diagnostics.");
       for (const name of Object.keys(assets)) {
+        if (name === "elk.js") continue; // shared with Flow, installed atomically in place
         const src = path.join(stage, name), dst = path.join(dir, name);
         if (fs.existsSync(src)) fs.renameSync(src, dst);
         else fs.rmSync(dst, { force: true });
@@ -93,4 +95,13 @@ export async function buildMap(repo, args = [], quiet = false) {
       fs.rmSync(stage, { recursive: true, force: true });
     }
   });
+  if (automatic) return;
+  let gitPath;
+  try { gitPath = git(repo, ["rev-parse", "--git-path", "atlas"]); } catch { return; }
+  const state = path.resolve(repo, gitPath);
+  fs.mkdirSync(state, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(state).isDirectory()) throw new Error("Expected an ordinary Atlas state directory");
+  const mark = path.join(state, "enabled");
+  try { fs.writeFileSync(mark, path.join(dir, "model.json") + "\n", { flag: "wx", mode: 0o600 }); }
+  catch (error) { if (error.code !== "EEXIST" || !fs.lstatSync(mark).isFile()) throw error; }
 }

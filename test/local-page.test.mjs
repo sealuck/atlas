@@ -23,8 +23,15 @@ test("local viewer runs offline, including for a new repository with no commits"
   execFileSync(process.execPath, [build, modelPath, "--local"]);
   const html = fs.readFileSync(path.join(dir, "atlas.html"), "utf8");
   assert.doesNotMatch(html, /(?:src|href)="https?:\/\//);
-  assert.match(html, /<script src="elk.js">/);
-  assert.ok(fs.statSync(path.join(dir, "elk.js")).size > 0);
+  assert.match(html, /<script src="elk\.js\?v=0\.9\.3-b0745abd7f23cd91">/);
+  const script = path.join(dir, "elk.js");
+  const expected = fs.readFileSync(script);
+  assert.ok(expected.length > 0);
+  const damaged = Buffer.from(expected);
+  damaged[damaged.length - 1] ^= 1;
+  fs.writeFileSync(script, damaged);
+  execFileSync(process.execPath, [build, modelPath, "--local"]);
+  assert.ok(fs.readFileSync(script).equals(expected), "replace a corrupt cache even when the length matches");
   assert.ok(!fs.existsSync(path.join(dir, "source.json")));
   assert.ok(!fs.existsSync(path.join(dir, "diffs.json")));
   const data = JSON.parse(html.match(/const DATA=(.*?)<\/script>/s)[1]);
@@ -42,7 +49,12 @@ test("a local build maps its checkout and ordinary files", t => {
   fs.mkdirSync(neighbor);
   fs.writeFileSync(path.join(neighbor, "neighbor.js"), "export const neighbor = true;");
   fs.writeFileSync(path.join(repo, "app.js"), "export const app = true;");
-  fs.symlinkSync(path.join(neighbor, "neighbor.js"), path.join(repo, "link.js"));
+  try { fs.symlinkSync(path.join(neighbor, "neighbor.js"), path.join(repo, "link.js")); }
+  catch (e) {
+    if (process.platform !== "win32" || e.code !== "EPERM") throw e;
+    // Use an available Windows reparse point when file symlinks require privileges.
+    fs.symlinkSync(neighbor, path.join(repo,"link.js"), "junction");
+  }
   const file = path.join(dir, "model.json");
   fs.writeFileSync(file, JSON.stringify({
     name: "Library", repo: neighbor, root: { id: "app", name: "Library", paths: ["**"] },

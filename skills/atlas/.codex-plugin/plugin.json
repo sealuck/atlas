@@ -1,14 +1,16 @@
 {
   "name": "atlas",
-  "version": "0.2.0",
-  "description": "Build and explore local codebase maps with Git history and Codex turn diffs.",
+  "version": "0.8.0",
+  "description": "Explore architecture, step through code flows, watch live updates and inspect Codex turn diffs locally.",
   "license": "MIT",
   "skills": "./codex/skills/",
   "hooks": "./codex/hooks.json",
   "interface": {
     "displayName": "Atlas",
-    "shortDescription": "Explore local codebase maps and turn history",
+    "shortDescription": "Live code maps, flows and Codex history",
     "category": "Developer Tools",
-    "defaultPrompt": ["Map this repository with Atlas."]
+    "defaultPrompt": [
+      "Map this repository with Atlas."
+    ]
   }
 }

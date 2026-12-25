@@ -2,16 +2,19 @@
 // Atlas builder: a model (the meaning: boxes, names, which files each group owns) + a scan of the repo (the facts:
 // files, imports, outside services) -> one self-contained HTML page.
 //
-//   node build.mjs <repo>/.atlas/model.json [--out file.html]
+//   node build.mjs <repo>/.atlas/model.json [--out file.html] [--share]
+//   --share: the copy to publish. Leaves out the repo's local path (and with it the editor button).
 //
 // The repo is model.repo (relative to the model file), or the folder above .atlas/. The page goes beside the model.
-import fs from "node:fs";
-import path from "node:path";
-import { gunzipSync } from "node:zlib";
-import { fileURLToPath } from "node:url";
-import { spawnSync } from "node:child_process";
+import { installLayout, localPage } from "./offline.mjs";
 import { folderView, folderLayout } from "./folders.mjs";
 import { analyzeGo } from "./go.mjs";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+import { makeRedactor } from "./redact.mjs";
+import { flowStatus } from "./flow/status.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -27,30 +30,53 @@ const out = outArg > -1 ? path.resolve(args[outArg + 1]) : path.join(modelDir, "
 // In e.g. **/*_test.go the directory wildcard already consumes the filename prefix.
 // Combining the adjacent wildcards avoids quadratic backtracking on long paths.
 const globRe = (g) => new RegExp("^" + g.replace(/\*\*\/\*(?=[^*/])/g, "**").replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*\/?/g, "\u0000").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]").replace(/\u0000/g, ".*") + "$");
-const LANG = { ".ts": "js", ".tsx": "js", ".mts": "js", ".cts": "js", ".js": "js", ".jsx": "js", ".mjs": "js", ".cjs": "js", ".java": "jvm", ".kt": "jvm", ".cls": "jvm", ".trigger": "jvm", ".py": "py", ".go": "go" };
+const LANG = { ".ts": "js", ".tsx": "js", ".mts": "js", ".cts": "js", ".js": "js", ".jsx": "js", ".mjs": "js", ".cjs": "js", ".java": "jvm", ".kt": "jvm", ".groovy": "jvm", ".cls": "jvm", ".trigger": "jvm", ".py": "py", ".c": "cpp", ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".h": "cpp", ".hh": "cpp", ".hpp": "cpp", ".hxx": "cpp", ".ipp": "cpp", ".go": "go", ".rs": "rs", ".php": "php", ".ex": "ex", ".exs": "ex", ".heex": "ex", ".cs": "cs" };
 // Salesforce Apex reads like Java. .cls is also LaTeX's class file, so Apex only counts inside classes/ (and triggers/).
 const APEX_DIR = { ".cls": "classes", ".trigger": "triggers" };
 const isApex = (f) => { const d = APEX_DIR[path.extname(f)]; return !!d && f.split("/").slice(0, -1).includes(d); };
 const exts = model.extensions || Object.keys(LANG);
-const SKIP = ["node_modules", "dist", "build", "target", "out", ".next", "coverage", "__pycache__", "venv", ".venv", "site-packages", "vendor", "Pods", ".gradle"];
+// Build output is skipped by name only outside git: in a git repo, .gitignore says what is output, so a tracked
+// scripts/build/ stays on the map. Third-party folders are skipped by name either way.
+const OUTPUT = ["dist", "build", "target", "out", ".next", "coverage", "__pycache__", "_build", "deps"];
+const THIRD_PARTY = ["node_modules", "venv", ".venv", "site-packages", "vendor", "Pods", ".gradle", "testdata"];
 const exclude = (model.exclude || []).map(globRe);
 
-// 1. Files
-const files = [], schemaFiles = [], goManifests = [];
-(function walk(dir) {
-  for (const e of fs.readdirSync(path.join(repo, dir), { withFileTypes: true })) {
-    if (localMode && !e.isDirectory() && !e.isFile()) continue;
+// Git for Windows can walk directory junctions. Validate every directory component too.
+const safeDirs = new Map([[".", true]]);
+function regular(rel) {
+  const parent = path.posix.dirname(rel);
+  return directory(parent) && fs.lstatSync(path.join(repo, rel), { throwIfNoEntry: false })?.isFile();
+}
+function directory(rel) {
+  if (safeDirs.has(rel)) return safeDirs.get(rel);
+  const safe = directory(path.posix.dirname(rel)) && fs.lstatSync(path.join(repo, rel), { throwIfNoEntry: false })?.isDirectory();
+  safeDirs.set(rel, !!safe);
+  return !!safe;
+}
+const listed = (() => {
+  const r = spawnSync("git", ["-C", repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], { maxBuffer: 1 << 30 });
+  return r.status === 0 ? r.stdout.toString().split("\0").filter((f) => f && regular(f)) : null;
+})();
+const SKIP = listed ? THIRD_PARTY : [...OUTPUT, ...THIRD_PARTY];
+const skipped = (rel) => rel.split("/").some((name, i, parts) => {
+  const sub = parts.slice(0, i + 1).join("/");
+  return name.startsWith(".") || (i < parts.length - 1 && SKIP.includes(name)) || exclude.some((r) => r.test(sub) || (i < parts.length - 1 && r.test(sub + "/")));
+});
+const repoFiles = listed ? listed.filter((f) => !skipped(f)).sort() : [];
+if (!listed) (function walk(dir) {
+  const entries = fs.readdirSync(path.join(repo, dir), { withFileTypes: true });
+  const dotnet = entries.some((e) => e.name.endsWith(".csproj")); // a .NET project builds into bin/ and obj/ beside it
+  for (const e of entries) {
     const rel = dir ? `${dir}/${e.name}` : e.name;
-    if (e.name.startsWith(".") || SKIP.includes(e.name) || exclude.some((r) => r.test(rel) || r.test(rel + "/"))) continue;
-    if (e.isDirectory()) walk(rel);
-    else {
-      if (/\.(sql|prisma)$/.test(e.name)) schemaFiles.push(rel);
-      if (e.isFile() && (e.name === "go.mod" || e.name === "go.work")) goManifests.push(rel);
-      if (e.name.endsWith(".go") && !e.isFile()) continue;
-      if (exts.includes(path.extname(e.name)) && !e.name.endsWith(".d.ts") && (!APEX_DIR[path.extname(e.name)] || isApex(rel))) files.push(rel);
-    }
+    if (e.name.startsWith(".") || SKIP.includes(e.name) || (dotnet && (e.name === "bin" || e.name === "obj")) || exclude.some((r) => r.test(rel) || r.test(rel + "/"))) continue;
+    if (e.isDirectory()) walk(rel); else if (e.isFile()) repoFiles.push(rel);
   }
 })("");
+
+// 1. Files
+const packageJsons = repoFiles.filter((f) => path.basename(f) === "package.json");
+const files = repoFiles.filter((rel) => { const name = path.basename(rel); return exts.includes(path.extname(name)) && !name.endsWith(".d.ts") && (!APEX_DIR[path.extname(name)] || isApex(rel)); });
+const goManifests = repoFiles.filter((f) => /^go\.(mod|work)$/.test(path.basename(f)));
 const fileSet = new Set(files);
 const src = new Map(files.map((f) => [f, fs.readFileSync(path.join(repo, f), "utf8")]));
 const langOf = (f) => (APEX_DIR[path.extname(f)] && !isApex(f) ? undefined : LANG[path.extname(f)]);
@@ -74,24 +100,48 @@ for (const f of files) {
 }
 
 // 3. Imports, per language. Each returns { local: [file], external: [package-ish name] }.
-// JS/TS: relative paths and tsconfig "paths" aliases (default "@/" -> repo root).
+// JS/TS: relative paths, then the "paths" aliases and "baseUrl" of the file's nearest tsconfig.json (or jsconfig.json) and the configs
+// it extends, so each app in a monorepo resolves through its own (default "@/" -> repo root), then workspace packages.
 // An alias key ending in "*" matches a prefix, any other key only itself; the longest key wins.
-const aliases = [{ key: "@/", wild: true, pre: "", post: "" }];
-function readConfig(name) {
-  const file = path.join(repo, name);
-  if (localMode && !fs.lstatSync(file).isFile()) throw new Error("Expected a regular config file");
-  return fs.readFileSync(file, "utf8");
+// Comments are stripped outside strings only: path keys such as "@app/*" hold "/*".
+const allowedFiles = new Set(repoFiles);
+function readConfig(rel) {
+  if (localMode && !allowedFiles.has(rel)) throw new Error("Config is outside the scanned checkout");
+  return fs.readFileSync(path.join(repo, rel), "utf8");
 }
-try {
-  // Comments are stripped outside strings only: path keys such as "@app/*" hold "/*".
-  const ts = JSON.parse(readConfig("tsconfig.json").replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m, str) => str ?? "").replace(/,(\s*[}\]])/g, "$1"));
-  const base = ts.compilerOptions?.baseUrl || ".";
-  for (const [k, v] of Object.entries(ts.compilerOptions?.paths || {})) {
-    const target = path.posix.join(base, String(v[0])).replace(/^\.\//, "").replace(/^\.$/, ""), star = target.indexOf("*");
-    aliases.push({ key: k.replace(/\*$/, ""), wild: k.endsWith("*"), pre: star < 0 ? target : target.slice(0, star), post: star < 0 ? "" : target.slice(star + 1) });
+const readJsonc = (rel) => JSON.parse(readConfig(rel).replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m, str) => str ?? "").replace(/,(\s*[}\]])/g, "$1"));
+// As tsc reads them: baseUrl is relative to the config that sets it, paths to baseUrl or else to the config that sets them.
+function tsOptions(rel, seen = new Set()) {
+  if (seen.has(rel)) return null;
+  seen.add(rel);
+  let ts;
+  try { ts = readJsonc(rel); } catch { return null; }
+  const dir = path.posix.dirname(rel), o = {}, c = ts.compilerOptions || {};
+  for (const e of [].concat(ts.extends || [])) if (String(e).startsWith(".")) Object.assign(o, tsOptions(path.posix.join(dir, /\.json$/.test(e) ? e : e + ".json"), seen));
+  if (c.baseUrl !== undefined) o.baseUrl = path.posix.join(dir, c.baseUrl);
+  if (c.paths) Object.assign(o, { paths: c.paths, pathsDir: dir });
+  return o;
+}
+const DEFAULT_ALIAS = { key: "@/", wild: true, pre: "", post: "" };
+const tsconfigs = new Map(); // folder -> { aliases, baseUrl } of its nearest tsconfig.json or jsconfig.json
+function tsconfigFor(dir) {
+  if (tsconfigs.has(dir)) return tsconfigs.get(dir);
+  // A JavaScript project keeps the same options in jsconfig.json; where a folder has both, tsconfig.json is the one read, as tsc does.
+  const o = tsOptions(path.posix.join(dir, "tsconfig.json")) ?? tsOptions(path.posix.join(dir, "jsconfig.json"));
+  let cfg;
+  if (!o) cfg = dir === "." ? { aliases: [DEFAULT_ALIAS], baseUrl: null } : tsconfigFor(path.posix.dirname(dir));
+  else {
+    const aliases = Object.entries(o.paths || {}).flatMap(([k, v]) => [].concat(v).map((t) => {
+      const target = path.posix.join(o.baseUrl ?? o.pathsDir, String(t)).replace(/^\.\//, "").replace(/^\.$/, ""), star = target.indexOf("*");
+      return { key: k.replace(/\*$/, ""), wild: k.endsWith("*"), pre: star < 0 ? target : target.slice(0, star), post: star < 0 ? "" : target.slice(star + 1) };
+    }));
+    aliases.sort((a, b) => b.key.length - a.key.length);
+    // The default goes last: ahead of the tsconfig's own "@/*" it sent every "@/x" to the repo root.
+    cfg = { aliases: [...aliases, DEFAULT_ALIAS], baseUrl: o.baseUrl ?? null };
   }
-  aliases.sort((a, b) => b.key.length - a.key.length);
-} catch {}
+  tsconfigs.set(dir, cfg);
+  return cfg;
+}
 // Salesforce DX: each package directory in sfdx-project.json is one Apex namespace (force-app, 2gp-packages/<name>, …).
 let sfdxDirs = [];
 try {
@@ -119,14 +169,53 @@ function jsImports(f, text) {
   for (const s of specs) {
     const sf = lwcImport(f, s);
     if (sf) { local.push(sf); continue; }
-    let base = null;
-    if (s.startsWith(".")) base = path.posix.normalize(path.posix.join(path.posix.dirname(f), s));
-    else for (const a of aliases) if (a.wild ? s.startsWith(a.key) : s === a.key) { base = path.posix.normalize(a.wild ? a.pre + s.slice(a.key.length) + a.post : a.pre); break; }
-    if (base === null) { external.push(s.startsWith("@") ? s.split("/").slice(0, 2).join("/") : s.split("/")[0]); continue; }
-    const hit = ["", ".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js"].map((x) => base + x).find((x) => fileSet.has(x));
-    if (hit) local.push(hit);
+    const hit = jsTarget(f, s);
+    if (hit === null) external.push(s.startsWith("@") ? s.split("/").slice(0, 2).join("/") : s.split("/")[0]);
+    else if (hit) local.push(hit);
   }
   return { local, external };
+}
+// TypeScript ESM imports name the compiled file: "./util.js" for util.ts.
+const TS_OF = { ".js": [".ts", ".tsx"], ".jsx": [".tsx"], ".mjs": [".mts"], ".cjs": [".cts"] };
+const fileAt = (base) => ["", ".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js"].map((x) => base + x).find((x) => fileSet.has(x))
+  ?? (TS_OF[path.posix.extname(base)] || []).map((x) => base.replace(/\.\w+$/, x)).find((x) => fileSet.has(x));
+// The file an import names; "" when it is the repo's own but names no scanned file (a stylesheet, say); null for a package.
+function jsTarget(f, s) {
+  const dir = path.posix.dirname(f);
+  if (s.startsWith(".")) return fileAt(path.posix.normalize(path.posix.join(dir, s))) ?? "";
+  const { aliases, baseUrl } = tsconfigFor(dir);
+  let ours = false;
+  for (const a of aliases) if (a.wild ? s.startsWith(a.key) : s === a.key) {
+    const hit = fileAt(path.posix.normalize(a.wild ? a.pre + s.slice(a.key.length) + a.post : a.pre));
+    if (hit) return hit;
+    ours = true;
+  }
+  if (baseUrl !== null) { const hit = fileAt(path.posix.normalize(path.posix.join(baseUrl, s))); if (hit) return hit; }
+  return packageTarget(s) ?? (ours ? "" : null);
+}
+// Workspace packages: an import by the name in one of the repo's package.json files goes to that package's source.
+const workspace = new Map();
+for (const rel of packageJsons) try { const p = readJsonc(rel); if (typeof p.name === "string" && !workspace.has(p.name)) workspace.set(p.name, { dir: path.posix.dirname(rel), p }); } catch {}
+const pickExport = (t) => (typeof t === "string" ? t : Array.isArray(t) ? t.map(pickExport).find(Boolean) : t && typeof t === "object" ? pickExport(t.source ?? t.types ?? t.import ?? t.default ?? t.require) : undefined);
+function exportOf(exp, key) { // through conditions ("types", "import", …) and "./*" patterns
+  if (!exp || typeof exp !== "object" || Array.isArray(exp) || !Object.keys(exp).some((k) => k.startsWith("."))) return key === "." ? pickExport(exp) : undefined;
+  if (key in exp) return pickExport(exp[key]);
+  for (const [k, v] of Object.entries(exp)) {
+    const [pre, post] = k.split("*");
+    if (post !== undefined && key.startsWith(pre) && key.endsWith(post) && key.length >= pre.length + post.length) return pickExport(v)?.replace("*", key.slice(pre.length, key.length - post.length));
+  }
+}
+function packageTarget(s) {
+  const name = s.startsWith("@") ? s.split("/").slice(0, 2).join("/") : s.split("/")[0], pkg = workspace.get(name);
+  if (!pkg) return null;
+  const sub = s.slice(name.length + 1), { p, dir } = pkg;
+  // Entries usually name build output (dist/x.js, dist/x.d.ts), which isn't scanned: look under src/ too.
+  for (const e of [exportOf(p.exports, sub ? "./" + sub : "."), ...(sub ? [] : [p.source, p.types, p.typings, p.module, p.main])]) if (typeof e === "string") {
+    const t = e.replace(/^\.\//, "").replace(/\.d\.[mc]?ts$/, "");
+    const hit = fileAt(path.posix.join(dir, t)) ?? fileAt(path.posix.join(dir, t.replace(/^(dist|build|lib|out)\//, "src/")));
+    if (hit) return hit;
+  }
+  return fileAt(path.posix.join(dir, "src", sub || "index")) ?? fileAt(path.posix.join(dir, sub || "index")) ?? "";
 }
 // Java/Kotlin: package + class name index; explicit imports, wildcard imports, and same-package references.
 // Apex has no package or import lines: its package is the SFDX root, names are case-insensitive, and triggers
@@ -136,7 +225,7 @@ const jvm = new Map(), byPkg = new Map();
 for (const f of files) if (langOf(f) === "jvm") {
   if (f.endsWith(".trigger")) continue;
   const pkg = jvmPkgOf(f, src.get(f));
-  let cls = path.basename(f).replace(/\.(java|kt|cls)$/, "");
+  let cls = path.basename(f).replace(/\.(java|kt|groovy|cls)$/, "");
   if (isApex(f)) cls = cls.toLowerCase();
   else jvm.set(pkg ? `${pkg}.${cls}` : cls, f);
   (byPkg.get(pkg) || byPkg.set(pkg, []).get(pkg)).push({ f, cls });
@@ -145,7 +234,8 @@ function jvmImports(f, text) {
   const local = new Set(), external = [];
   const pkg = jvmPkgOf(f, text);
   const scan = new Set([pkg]);
-  for (const m of text.matchAll(/^\s*import\s+(?:static\s+)?([\w.]+?)(\.\*)?\s*;?\s*$/gm)) {
+  // "as Name" is Kotlin's and Groovy's alias; a comment may follow on the same line
+  for (const m of text.matchAll(/^\s*import\s+(?:static\s+)?([\w.]+?)(\.\*)?(?:\s+as\s+\w+)?\s*;?\s*(?:\/[/*].*)?$/gm)) {
     if (m[2]) { if (byPkg.has(m[1])) scan.add(m[1]); else external.push(m[1]); continue; }
     let parts = m[1].split("."), hit = null;
     while (parts.length && !(hit = jvm.get(parts.join(".")))) parts = parts.slice(0, -1);
@@ -157,30 +247,835 @@ function jvmImports(f, text) {
   for (const p of scan) for (const { f: g, cls } of byPkg.get(p) || []) if (g !== f && words.has(cls)) local.add(g);
   return { local: [...local], external };
 }
-// Python: module index from file paths (with or without a leading src/), absolute and relative imports.
-const pyMods = new Map();
+// Python: module index from file paths (with or without the src/ folder above a package), absolute and relative imports.
+const pyMods = new Map(), pySrcAliases = new Map();
 for (const f of files) if (langOf(f) === "py") {
   const mod = f.replace(/\.py$/, "").replace(/\/__init__$/, "").split("/").join(".");
   pyMods.set(mod, f);
-  const m = mod.match(/^(?:src|lib|app)\.(.+)$/); if (m && !pyMods.has(m[1])) pyMods.set(m[1], f);
+  const m = mod.match(/^(?:src|lib|app)\.(.+)$/);
+  if (m && !pyMods.has(m[1])) pyMods.set(m[1], f);
+  // Outside a project, only expose an alias if it identifies a single module.
+  const alias = mod.match(/^.*\.src\.(.+)$/)?.[1];
+  if (alias) pySrcAliases.set(alias, pySrcAliases.has(alias) ? null : f);
 }
 function pyImports(f, text) {
   const local = new Set(), external = [];
   const here_ = f.replace(/\.py$/, "").split("/").slice(0, -1);
-  const find = (mod) => { let parts = mod.split("."); while (parts.length) { const hit = pyMods.get(parts.join(".")); if (hit) return hit; parts = parts.slice(0, -1); } return null; };
+  // Prefer the importing project's src/ over another project's same-named package.
+  const root = here_.slice(0, here_.lastIndexOf("src") + 1).join(".");
+  const lookup = (mod) => (root && pyMods.get(root + "." + mod)) || pyMods.get(mod) || pySrcAliases.get(mod);
+  const find = (mod) => {
+    while (mod) {
+      const hit = lookup(mod);
+      if (hit) return hit;
+      const dot = mod.lastIndexOf(".");
+      if (dot < 0) break;
+      mod = mod.slice(0, dot);
+    }
+  };
   const abs = (dots, mod) => (dots ? [...here_.slice(0, here_.length - (dots - 1)), ...(mod ? mod.split(".") : [])].join(".") : mod);
-  for (const m of text.matchAll(/^\s*from\s+(\.*)([\w.]*)\s+import\s+\(?([\w\s,*]+)\)?/gm)) {
+  // Names end at the line end unless parenthesized: letting them cross lines swallowed the next import line.
+  const code = text.replace(/#.*/g, "");
+  for (const m of code.matchAll(/^[ \t]*from[ \t]+(\.*)([\w.]*)[ \t]+import\b[ \t]*(?:\(([^)]*)\)|([\w \t,*]+))/gm)) {
     const base = abs(m[1].length, m[2]);
     let any = false;
-    for (const name of m[3].split(",").map((x) => x.trim().split(/\s+/)[0]).filter((x) => x && x !== "*")) { const hit = pyMods.get(base ? `${base}.${name}` : name); if (hit) { local.add(hit); any = true; } }
+    for (const item of (m[3] ?? m[4]).split(",")) {
+      const name = item.trim().split(/\s+/)[0];
+      if (!name || name === "*") continue;
+      const hit = lookup(base ? `${base}.${name}` : name);
+      if (hit) { local.add(hit); any = true; }
+    }
     if (!any) { const hit = find(base); if (hit) local.add(hit); else if (!m[1]) external.push(m[2].split(".")[0]); }
   }
-  for (const m of text.matchAll(/^\s*import\s+([\w., ]+)$/gm)) for (const mod of m[1].split(",").map((x) => x.trim().split(/\s+/)[0])) {
+  for (const m of code.matchAll(/^[ \t]*import[ \t]+([\w., \t]+)(?:;.*)?$/gm)) for (const mod of m[1].split(",").map((x) => x.trim().split(/\s+/)[0])) {
     const hit = find(mod); if (hit) local.add(hit); else external.push(mod.split(".")[0]);
   }
   return { local: [...local].filter((x) => x !== f), external };
 }
-const importsOf = { js: jsImports, jvm: jvmImports, py: pyImports };
+// Rust: one module index per Cargo package (src/a/b.rs and src/a/b/mod.rs are <crate>::a::b). `use` trees and inline
+// crate:: / super:: / self:: / <workspace crate>:: paths resolve to the deepest module file on the path, and
+// `pub use x::*` is followed two levels. `mod` lines make no arrow: they say "contains", not "uses". Not read:
+// #[path], modules made by macros, and a [lib] or [[bin]] with its own name or path.
+const rsCrates = [];
+if (files.some((f) => langOf(f) === "rs")) (function find(dir) {
+  const entries = fs.readdirSync(path.join(repo, dir), { withFileTypes: true });
+  const dotnet = entries.some((e) => e.name.endsWith(".csproj")); // a .NET project builds into bin/ and obj/ beside it
+  for (const e of entries) {
+    const rel = dir ? `${dir}/${e.name}` : e.name;
+    if (e.name.startsWith(".") || SKIP.includes(e.name) || (dotnet && (e.name === "bin" || e.name === "obj")) || exclude.some((r) => r.test(rel) || r.test(rel + "/"))) continue;
+    if (e.isDirectory()) find(rel);
+    else if (e.isFile() && e.name === "Cargo.toml") {
+      const m = fs.readFileSync(path.join(repo, rel), "utf8").match(/^\[package\][^[]*?^name\s*=\s*"([^"]+)"/m);
+      if (m) rsCrates.push({ dir, name: m[1].replace(/-/g, "_") });
+    }
+  }
+})("");
+rsCrates.sort((a, b) => b.dir.length - a.dir.length);
+const rsCrateOf = (f) => rsCrates.find((c) => !c.dir || f.startsWith(c.dir + "/"));
+const rsNames = new Set(rsCrates.map((c) => c.name));
+const rsMods = new Map(), rsSelf = new Map(), rsGlobs = new Map(); // module path -> file, file -> module path, module path -> [glob re-export]
+for (const f of files) if (langOf(f) === "rs") {
+  const c = rsCrateOf(f); if (!c) continue;
+  const rel = f.slice(c.dir ? c.dir.length + 1 : 0);
+  if (!rel.startsWith("src/") || rel.startsWith("src/bin/")) continue; // tests, benches, examples and extra binaries are crates of their own
+  const parts = rel.slice(4).replace(/\.rs$/, "").split("/");
+  if (parts[parts.length - 1] === "mod") parts.pop();
+  const root = parts.length === 1 && (parts[0] === "lib" || parts[0] === "main");
+  if (root) parts.pop();
+  const key = [c.name, ...parts].join("::");
+  rsSelf.set(f, key);
+  // with both lib.rs and main.rs, the library owns the crate name; main.rs still sees its own child modules
+  if (!(root && rel === "src/main.rs" && fileSet.has((c.dir ? c.dir + "/" : "") + "src/lib.rs"))) rsMods.set(key, f);
+}
+const rsStrip = (t) => t.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, "");
+function rsUseTree(s, pre, out) { // "a::b::{c, d::{e, f}, self}" -> [a,b,c] [a,b,d,e] [a,b,d,f] [a,b]
+  s = s.trim();
+  const br = s.indexOf("{");
+  if (br < 0) {
+    const p = s.replace(/\s+as\s+\w+$/, "").split("::").map((x) => x.trim()).filter((x) => x && x !== "*");
+    if (p[p.length - 1] === "self" && pre.length) p.pop();
+    out.push([...pre, ...p]); return;
+  }
+  const head = [...pre, ...s.slice(0, br).split("::").map((x) => x.trim()).filter(Boolean)];
+  let d = 0, cur = "";
+  for (const ch of s.slice(br + 1, s.lastIndexOf("}")) + ",") {
+    if (ch === "{") d++; if (ch === "}") d--;
+    if (ch === "," && d === 0) { if (cur.trim()) rsUseTree(cur, head, out); cur = ""; } else cur += ch;
+  }
+}
+for (const [f, key] of rsSelf) {
+  const g = [...rsStrip(src.get(f)).matchAll(/\bpub\s+use\s+([\w:]+)::\*\s*;/g)].map((m) => m[1].split("::"));
+  if (g.length && rsMods.get(key) === f) rsGlobs.set(key, g);
+}
+const RS_ROOTS = new Set(["crate", "self", "super"]);
+function rsResolve(segs, f, depth = 0) { // -> { file } | { ext: crate name } | {}
+  const c = rsCrateOf(f), self = rsSelf.get(f), rest = segs.slice(), first = rest[0];
+  let base, byName = false;
+  if (first === "crate") { base = self && [c.name]; rest.shift(); }
+  else if (first === "self") { base = self && self.split("::"); rest.shift(); }
+  else if (first === "super") { base = self && self.split("::"); while (rest[0] === "super") { rest.shift(); if (base) base.pop(); } }
+  else if (self && rsMods.has(`${self}::${first}`)) base = self.split("::"); // a child module, named without self::
+  else if (rsNames.has(first)) { base = [first]; byName = true; rest.shift(); }
+  else return { ext: first };
+  if (!base || !base.length || !rsMods.has(base.join("::"))) return {};
+  let key = base.join("::");
+  for (let i = 0; i < rest.length; i++) {
+    if (rsMods.has(`${key}::${rest[i]}`)) { key += "::" + rest[i]; continue; }
+    const from = rsMods.get(key);
+    if (depth < 2) for (const g of rsGlobs.get(key) || []) {
+      const r = rsResolve([...(RS_ROOTS.has(g[0]) || rsNames.has(g[0]) ? g : ["self", ...g]), ...rest.slice(i)], from, depth + 1);
+      if (r.file && r.file !== from) return r;
+    }
+    break;
+  }
+  const hit = rsMods.get(key);
+  if (!hit || hit === f) return {};
+  if (!byName && !key.includes("::")) return {}; // crate::Thing: an item of the crate root, not a module
+  return { file: hit };
+}
+function rsImports(f, text) {
+  const local = new Set(), external = new Set(), code = rsStrip(text), paths = [], self = rsSelf.get(f);
+  for (const m of code.matchAll(/\buse\s+([^;]+);/g)) rsUseTree(m[1], [], paths);
+  for (const m of code.matchAll(/\bextern\s+crate\s+(\w+)/g)) paths.push([m[1]]);
+  for (const m of code.matchAll(/(?<![\w:])([a-z_][a-z0-9_]*)((?:::[A-Za-z_]\w*)+)/g)) if (RS_ROOTS.has(m[1]) || rsNames.has(m[1]) || (self && rsMods.has(`${self}::${m[1]}`))) paths.push([m[1], ...m[2].split("::").filter(Boolean)]);
+  for (const p of paths) {
+    if (!p.length) continue;
+    const r = rsResolve(p, f);
+    if (r.file) local.add(r.file); else if (r.ext && !/^(std|core|alloc)$/.test(r.ext) && /^[a-z_]/.test(r.ext)) external.add(r.ext);
+  }
+  return { local: [...local], external: [...external] };
+}
+// Search only scanned paths. Quoted includes also search the including file's directory first.
+const cppRoots = model.includeRoots || ["", "include", "src"];
+function cppImports(f, text) {
+  const local = new Set(), external = [];
+  // Ignore commented directives without treating comment markers inside strings as comments.
+  const code = text.replace(/("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (_, literal) => literal ?? " ");
+  for (const m of code.matchAll(/^[ \t]*#[ \t]*include[ \t]*(?:"([^"\r\n]+)"|<([^>\r\n]+)>)/gm)) {
+    const spec = m[1] ?? m[2];
+    const roots = m[1] ? [path.posix.dirname(f), ...cppRoots] : cppRoots;
+    let hit;
+    for (const root of roots) {
+      const candidate = path.posix.join(root, spec);
+      if (fileSet.has(candidate)) { hit = candidate; break; }
+    }
+    if (!hit) external.push(spec.split("/")[0]);
+    else if (hit !== f) local.add(hit);
+  }
+  return { local: [...local], external };
+}
+// Go: a package is a folder, and go.mod gives the module path, so an import path names a folder in the repo.
+// A file links to the files of an imported package that declare the names it uses (alias.Name), and to the files of
+// its own package whose top-level names it uses. Methods aren't indexed: they're reached through values, not names.
+const goFiles = files.filter((f) => langOf(f) === "go");
+const goMods = []; // { mod, dir }
+if (goFiles.length) (function walk(dir) {
+  const entries = fs.readdirSync(path.join(repo, dir), { withFileTypes: true });
+  const dotnet = entries.some((e) => e.name.endsWith(".csproj")); // a .NET project builds into bin/ and obj/ beside it
+  for (const e of entries) {
+    const rel = dir ? `${dir}/${e.name}` : e.name;
+    if (e.name.startsWith(".") || SKIP.includes(e.name) || (dotnet && (e.name === "bin" || e.name === "obj")) || exclude.some((r) => r.test(rel) || r.test(rel + "/"))) continue;
+    if (e.isDirectory()) walk(rel);
+    else if (e.isFile() && e.name === "go.mod") { const m = fs.readFileSync(path.join(repo, rel), "utf8").match(/^module\s+"?([^\s"]+)"?/m); if (m) goMods.push({ mod: m[1], dir }); }
+  }
+})("");
+const goCode = (text) => text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|`[^`]*`|'(?:\\.|[^'\\\n])*'/g, " ");
+function goNames(code) { // top-level funcs, types, vars and consts, including those in ( … ) blocks
+  const names = new Set(), add = (list) => list.split(",").map((x) => x.trim()).forEach((x) => x && x !== "_" && names.add(x));
+  for (const m of code.matchAll(/^func\s+(\w+)/gm)) if (m[1] !== "init" && m[1] !== "main") names.add(m[1]);
+  for (const m of code.matchAll(/^(?:type|var|const)\s+(\w+(?:\s*,\s*\w+)*)/gm)) add(m[1]);
+  for (const m of code.matchAll(/^(?:type|var|const)\s*\(([\s\S]*?)^\)/gm)) for (const l of m[1].matchAll(/^\t(\w+(?:\s*,\s*\w+)*)/gm)) add(l[1]);
+  return names;
+}
+const goPkgs = new Map(); // folder -> [{ f, dir, pkg, names, init }]
+for (const f of goFiles) {
+  const code = goCode(src.get(f)), dir = f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : "";
+  const info = { f, dir, pkg: (code.match(/^package\s+(\w+)/m) || [])[1] || "", names: goNames(code), init: /^func\s+init\s*\(/m.test(code) };
+  (goPkgs.get(dir) || goPkgs.set(dir, []).get(dir)).push(info);
+}
+const goDirOf = (imp) => { // the repo folder an import path names, by the longest matching module path
+  let best = null;
+  for (const m of goMods) if ((imp === m.mod || imp.startsWith(m.mod + "/")) && (!best || m.mod.length > best.mod.length)) best = m;
+  return best ? [best.dir, imp.slice(best.mod.length + 1)].filter(Boolean).join("/") : null;
+};
+function goImports(f, text) {
+  // from the text given, not the index: history scans old versions of files, some no longer in the tree
+  const code = goCode(text), me = { dir: f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : "", pkg: (code.match(/^package\s+(\w+)/m) || [])[1] || "" };
+  const local = new Set(), external = [], specs = [];
+  const head = text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
+  for (const m of head.matchAll(/^import\s*\(([^)]*)\)/gm)) for (const s of m[1].matchAll(/^\s*([\w.]+\s+)?"([^"]+)"/gm)) specs.push([s[1]?.trim(), s[2]]);
+  for (const m of head.matchAll(/^import\s+([\w.]+\s+)?"([^"]+)"/gm)) specs.push([m[1]?.trim(), m[2]]);
+  const words = new Set(code.match(/\w+/g)), sel = new Map();
+  for (const m of code.matchAll(/\b(\w+)\.(\w+)/g)) (sel.get(m[1]) || sel.set(m[1], new Set()).get(m[1])).add(m[2]);
+  for (const [alias, imp] of specs) {
+    const dir = goDirOf(imp), pkg = dir === null ? [] : (goPkgs.get(dir) || []).filter((x) => !x.f.endsWith("_test.go"));
+    if (!pkg.length) { if (dir === null) external.push(imp); continue; }
+    const used = alias === "." ? words : sel.get(alias || pkg[0].pkg) || new Set();
+    let hit = alias === "_" ? pkg.filter((x) => x.init) : pkg.filter((x) => [...x.names].some((n) => used.has(n)));
+    if (!hit.length) hit = pkg; // the import is real even when no name is matched
+    for (const x of hit) local.add(x.f);
+  }
+  for (const x of goPkgs.get(me.dir) || []) if (x.f !== f && x.pkg === me.pkg && [...x.names].some((n) => words.has(n))) local.add(x.f);
+  return { local: [...local].filter((x) => x !== f), external };
+}
+// PHP: an index of the classes, interfaces, traits and enums each file declares, by fully qualified name (lowercased:
+// PHP ignores the case of a class name). A file reaches them through `use` lines, by bare name inside its own namespace
+// (which needs no `use`), by a name relative to the namespace or to an alias (`Models\Order`), and by `\Fully\Qualified`
+// name. Going by what a file declares rather than by composer.json means PSR-4, classmaps and WordPress's class-foo.php
+// all resolve. `require` / `include` of a path held in a string links to that file. Not read: `use function` /
+// `use const`, and class names put together at run time.
+// Only code names things: comments, strings, heredocs and the HTML outside <?php ... ?> are taken out first, in one pass
+// so that a quote inside a comment (or a "//" inside a string) can't open the wrong one.
+const PHP_OPEN = /<\?(?:php\b|=)/i;
+const PHP_SKIP = /\/\*[\s\S]*?\*\/|(?:\/\/|#(?!\[))[^\n]*?(?=\?>|\n|$)|'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*"|<<<[ \t]*(['"]?)(\w+)\1\r?\n[\s\S]*?\n[ \t]*\2\b|\?>[\s\S]*?(?:<\?(?:[pP][hH][pP]\b|=)|$)/g;
+function phpCode(text, keepStrings) {
+  const open = text.search(PHP_OPEN);
+  if (open < 0) return ""; // a template with no PHP in it
+  return text.slice(open).replace(PHP_SKIP, (m) => (m[0] === "'" || m[0] === '"' ? (keepStrings ? m : "''") : m[0] === "<" ? "''" : " "));
+}
+// A file can hold several namespaces, each with its own `use` lines: one { ns, code } per `namespace` statement.
+function phpBlocks(code) {
+  const blocks = [{ ns: "", from: 0 }];
+  for (const m of code.matchAll(/(?<![\w$\\])(?<!->)(?<!::)namespace(?:\s+([a-z_][\w\\]*)\s*[;{]|\s*\{)/gi)) blocks.push({ ns: m[1] || "", from: m.index + m[0].length, end: m.index });
+  return blocks.map((b, i) => ({ ns: b.ns, code: code.slice(b.from, blocks[i + 1]?.end) }));
+}
+const PHP_DECL = /(?<![\w$\\])(?<!->)(?<!::)(?:class|interface|trait|enum)\s+(?!(?:extends|implements)\b)(\w+)/gi; // not `new class extends Foo`
+const PHP_USE = /(?<![\w$\\])use\s+([^;()]+);/gi;
+const php = new Map(), phpSpaces = new Set(), phpStripped = new Map(); // lowercased name -> { file, name }; every namespace of the repo; file -> its blocks
+for (const f of files) if (langOf(f) === "php") {
+  const blocks = phpBlocks(phpCode(src.get(f)));
+  phpStripped.set(f, blocks);
+  for (const { ns, code } of blocks) for (const m of code.matchAll(PHP_DECL)) {
+    const key = ((ns ? ns + "\\" : "") + m[1]).toLowerCase();
+    // a name declared twice (a stub, a polyfill): the file named after the class is the real one
+    if (!php.has(key) || path.basename(f, ".php").toLowerCase() === m[1].toLowerCase()) php.set(key, { file: f, name: m[1] });
+    for (let p = ns.toLowerCase(); p; p = p.slice(0, Math.max(p.lastIndexOf("\\"), 0))) phpSpaces.add(p);
+  }
+}
+// Words that stand where a class could (`static $n`, `echo $x`, `self::`, `int $n`) and never are one.
+const PHP_WORDS = new Set(("abstract and array as bool break callable case catch class clone const continue declare default do echo else elseif empty enddeclare " +
+  "endfor endforeach endif endswitch endwhile eval exit die extends false final finally float fn for foreach function global goto if implements include include_once " +
+  "instanceof insteadof int interface isset iterable list match mixed namespace never new null object or parent print private protected public readonly require " +
+  "require_once return self static string switch throw trait true try unset use var void while xor yield").split(" "));
+// Is the name at `at` written where PHP only takes a class? Told from the code just before it and just after it.
+function phpIsClass(code, at, end) {
+  const before = code.slice(Math.max(at - 300, 0), at), after = code.slice(end, end + 200);
+  return /^\s*::/.test(after) // Foo::bar()
+    || /\b(?:new|instanceof)\s+$/i.test(before)
+    || /\b(?:extends|implements|use)\s+(?:[\w\\]+\s*,\s*)*$/i.test(before)
+    || /\bcatch\s*\([^()$]*$/i.test(before)
+    || /^(?:\s*[|&]\s*\\?\w[\w\\]*)*\s+&?(?:\.\.\.)?\$/.test(after) // a parameter or property type: Foo|Bar $x
+    || (/\)\s*:\s*\??(?:[\w\\]+\s*[|&]\s*)*$/.test(before) && /\b(?:function|fn)\b[^;{}]*$/i.test(code.slice(Math.max(at - 2000, 0), at))) // a return type, not `f() ? g() : FOO`
+    || phpInAttribute(code, at);
+}
+// #[Foo, Bar( 1 )]: Foo and Bar are classes, although Bar looks like a call. What sits inside their parentheses isn't.
+function phpInAttribute(code, at) {
+  const open = code.lastIndexOf("#[", at);
+  if (open < 0) return false;
+  let depth = 0;
+  for (let i = open + 1; i < at; i++) {
+    if ("([{".includes(code[i])) depth++;
+    else if (")]}".includes(code[i]) && !--depth) return false; // the attribute ended before the name
+  }
+  return depth === 1;
+}
+function phpImports(f, text) {
+  const local = new Set(), external = new Set();
+  for (const { ns, code } of src.get(f) === text ? phpStripped.get(f) : phpBlocks(phpCode(text))) {
+    const alias = new Map(), full = (name) => (ns ? ns + "\\" : "") + name;
+    // Imports come before the first declaration. Past it, `use` pulls a trait into a class, and that name resolves like any other.
+    const decl = code.search(new RegExp(PHP_DECL.source, "i")), head = decl < 0 ? code.length : decl;
+    for (const m of code.slice(0, head).matchAll(PHP_USE)) {
+      if (/^(function|const)\s/i.test(m[1])) continue;
+      const group = m[1].match(/^\\?([\w\\]+?)\\?\s*\{([^}]*)\}/); // use A\B\{C, D as E};
+      const clauses = group ? group[2].split(",").map((x) => x.trim()).filter((x) => x && !/^(function|const)\s/i.test(x)).map((x) => `${group[1]}\\${x}`) : m[1].split(",");
+      for (const c of clauses) {
+        const [path_, as] = c.trim().split(/\s+as\s+/i), name = path_.replace(/^\\/, "");
+        if (!/^[\w\\]+$/.test(name)) continue;
+        alias.set((as || name.slice(name.lastIndexOf("\\") + 1)).toLowerCase(), name);
+        const hit = php.get(name.toLowerCase());
+        if (hit) local.add(hit.file); else if (!phpSpaces.has(name.toLowerCase())) external.add(name); // `use App\Models;` imports a namespace of ours
+      }
+    }
+    // Every other name in the code. A member (->name, ::NAME) or a variable is never a class.
+    const rest = code.slice(0, head).replace(PHP_USE, (m) => " ".repeat(m.length)) + code.slice(head);
+    for (const m of rest.matchAll(/(?<![\w$\\])(?<!->)(?<!::)\\?[A-Za-z_]\w*(?:\\[A-Za-z_]\w*)*/g)) {
+      const raw = m[0], abs = raw[0] === "\\", cut = raw.indexOf("\\", 1), first = (cut < 0 ? raw : raw.slice(0, cut)).toLowerCase();
+      const here = first === "namespace" && cut > 0; // namespace\Foo: this namespace, whatever the aliases
+      if (!abs && !here && PHP_WORDS.has(first)) continue;
+      const end = m.index + raw.length, aliased = !abs && alias.has(first);
+      const name = abs ? raw.slice(1) : here ? full(raw.slice(cut + 1)) : aliased ? alias.get(first) + (cut < 0 ? "" : raw.slice(cut)) : full(raw);
+      const hit = php.get(name.toLowerCase());
+      if (hit ? hit.file === f || local.has(hit.file) : phpSpaces.has(name.toLowerCase())) continue;
+      const isClass = phpIsClass(rest, m.index, end);
+      if (hit) {
+        // Elsewhere, a call `Foo(`, a named argument `Foo:`, a constant `FOO =`, a method or an enum case share names with
+        // classes. What is left is taken for the class only if spelled like it: `ORDER` is a constant, not the class Order.
+        const other = /^\s*(?:\(|:(?!:)|=(?![=>]))/.test(rest.slice(end, end + 20)) || /\b(?:function|fn|const|case)\s+&?$/i.test(rest.slice(Math.max(m.index - 20, 0), m.index));
+        if (isClass || (!other && name.slice(name.lastIndexOf("\\") + 1) === hit.name)) local.add(hit.file);
+      }
+      // Someone else's, with or without a leading backslash: new \WP_Error, WP_Error::X. Not \strlen( or \WP_DEBUG.
+      else if (isClass) external.add(abs || aliased || here ? name : raw);
+    }
+  }
+  // require __DIR__ . '/inc/setup.php': next to this file first, then in each folder above it
+  for (const m of phpCode(text, true).matchAll(/(?<![\w$\\])(?<!->)(?<!::)(?:require|include)(?:_once)?\b[^;]*?['"]\/?([^'"\n]+\.php)['"]/gi)) {
+    for (let d = path.posix.dirname(f); ; d = path.posix.dirname(d)) {
+      const t = path.posix.normalize(path.posix.join(d, m[1]));
+      if (fileSet.has(t)) { local.add(t); break; }
+      if (d === ".") break;
+    }
+  }
+  local.delete(f);
+  return { local: [...local], external: [...external] };
+}
+// Elixir: a module is named by its defmodule, not its path. Every module name in the code (alias, import, use,
+// %Struct{}, Mod.fun) is expanded through the file's aliases and links to the file that defines it, the longest
+// known prefix winning (never a bare root like `MyApp` unless the code names it). Strings, comments and docs are
+// skipped. In HEEx (.heex files and ~H) only remote component tags (<MyAppWeb.Nav.bar>) and {…} / <%= %> code count;
+// a module links to its colocated foo.html.heex and to the templates its embed_templates names.
+// Not read: modules made by macros, aliases inside quote, and <.local> components (they come in through `use`).
+const exMods = new Map(), exRoots = new Set();
+const exModRe = /^([ \t]*)defmodule\s+([A-Z]\w*(?:\.[A-Z]\w*)*)/gm;
+// A nested module lives under the module open around it, found by indent as `mix format` writes it. Strings, docs,
+// comments and `quote do` bodies are blanked first (same length, so positions still match the text): a @moduledoc
+// that shows `defmodule App.Repo` defines nothing.
+const exModsIn = (text) => {
+  const out = [], open = [];
+  for (const m of exNoQuote(exStrip(text, true)).matchAll(exModRe)) {
+    while (open.length && open.at(-1).indent >= m[1].length) open.pop();
+    const top = open.at(-1)?.name, name = top && !m[2].startsWith(top + ".") ? `${top}.${m[2]}` : m[2];
+    open.push({ indent: m[1].length, name }); out.push({ name, at: m.index });
+  }
+  return out;
+};
+function exNoQuote(code) { // `quote do … end` blanked, line by line, up to the `end` at the same indent
+  let skip = null;
+  return code.split("\n").map((l) => {
+    const indent = l.match(/^\s*/)[0];
+    if (skip !== null) {
+      if (indent === skip && /^end\b/.test(l.trim())) { skip = null; return " ".repeat(l.length); }
+      if (!l.trim() || indent.length > skip.length) return " ".repeat(l.length);
+      skip = null;
+    }
+    if (/\bquote\b[^\n]*\bdo\s*$/.test(l)) skip = indent;
+    return l;
+  }).join("\n");
+}
+function exSkip(text, i, close, interp) { // from just inside a string to just past its close
+  while (i < text.length) {
+    if (text[i] === "\\") { i += 2; continue; }
+    if (text.startsWith(close, i)) return i + close.length;
+    if (interp && text[i] === "#" && text[i + 1] === "{") { i = exCodeEnd(text, i + 2); continue; }
+    i++;
+  }
+  return -1;
+}
+function exCodeEnd(text, i) { // just past the } that closes #{… or {…, skipping strings inside
+  for (let d = 1; i < text.length; i++) {
+    if (text[i] === '"') { const tri = text.startsWith('"""', i), e = exSkip(text, i + (tri ? 3 : 1), tri ? '"""' : '"', true); if (e < 0) return text.length; i = e - 1; continue; }
+    if (text[i] === "{") d++; else if (text[i] === "}" && --d === 0) return i + 1;
+  }
+  return text.length;
+}
+const EX_CLOSE = { "(": ")", "[": "]", "{": "}", "<": ">" };
+for (const f of files) if (langOf(f) === "ex" && !f.endsWith(".heex"))
+  for (const { name } of exModsIn(src.get(f))) { if (!exMods.has(name)) exMods.set(name, f); exRoots.add(name.split(".")[0]); }
+// With keep, everything blanked turns into spaces (newlines kept), so the result lines up with the text.
+function blank(s) { return s.replace(/[^\n]/g, " "); }
+function exStrip(text, keep = false) { // the code with strings, sigils and comments blanked; ~H bodies reduced to the code they hold
+  let out = "";
+  for (let i = 0; i < text.length; ) {
+    const c = text[i];
+    if (c === "#") { const e = text.indexOf("\n", i), j = e < 0 ? text.length : e; if (keep) out += blank(text.slice(i, j)); i = j; continue; }
+    if (c === "?" && !/\w/.test(text[i - 1] || "")) { const j = Math.min(text.length, i + (text[i + 1] === "\\" ? 3 : 2)); out += keep ? blank(text.slice(i, j)) : " "; i = j; continue; } // ?a, ?"
+    const sig = c === "~" && text.slice(i + 1).match(/^([a-z]|[A-Z][A-Z0-9]*)/);
+    if (sig && !/^["'\/|(\[{<]$/.test(text[i + 1 + sig[1].length] || "")) { out += c; i++; continue; } // ~~~x, or ~ at the end: not a sigil
+    if (sig || c === '"' || c === "'") {
+      const at = sig ? i + 1 + sig[1].length : i, q = text[at];
+      const tri = text.startsWith(q.repeat(3), at), close = tri ? q.repeat(3) : EX_CLOSE[q] || q;
+      const interp = !sig || /^[a-z]/.test(sig[1]), end = exSkip(text, at + close.length, close, interp);
+      if (end < 0) { out += c; i++; continue; }
+      if (keep) { let j = end; while (/[a-zA-Z]/.test(text[j] || "")) j++; out += blank(text.slice(i, j)); i = j; continue; }
+      const body = text.slice(at + close.length, end - close.length);
+      if (sig && sig[1] === "H") out += ` ${heexCode(body)} `;
+      else { out += ' "" '; if (interp) for (let j = body.indexOf("#{"); j >= 0; j = body.indexOf("#{", j)) { const e = exCodeEnd(body, j + 2); out += ` ${exStrip(body.slice(j + 2, e - 1))} `; j = e; } }
+      for (i = end; /[a-zA-Z]/.test(text[i] || ""); ) i++; // sigil modifiers
+      continue;
+    }
+    out += c; i++;
+  }
+  return out;
+}
+function heexCode(body) {
+  body = body.replace(/<%!--[\s\S]*?--%>|<!--[\s\S]*?-->/g, "");
+  const parts = [...body.matchAll(/<\/?([A-Z]\w*(?:\.[A-Z]\w*)*)\.[a-z_]\w*/g)].map((m) => m[1]);
+  for (const m of body.matchAll(/<%=?([\s\S]*?)%>/g)) parts.push(exStrip(m[1]));
+  for (let i = body.indexOf("{"); i >= 0; i = body.indexOf("{", i)) { const e = exCodeEnd(body, i + 1); parts.push(exStrip(body.slice(i + 1, e - 1))); i = e; }
+  return parts.join(" ");
+}
+function exScope(code) { // the module a file defines first, and a function that expands its aliases
+  const me = (code.match(/\bdefmodule\s+([A-Z][\w.]*)/) || [])[1] || "", aliases = new Map();
+  const expand = (name) => { const [h, ...rest] = name.split("."); return [h === "__MODULE__" ? me : aliases.get(h) || h, ...rest].join("."); };
+  for (const m of code.matchAll(/\balias\(?\s*((?:__MODULE__|[A-Z]\w*)(?:\.[A-Z]\w*)*)(?:\.\{([^}]*)\}|\s*,\s*as:\s*([A-Z]\w*))?/g)) {
+    const base = expand(m[1]);
+    if (m[2]) for (const x of m[2].split(",").map((s) => s.trim()).filter(Boolean)) aliases.set(x.split(".").pop(), `${base}.${x}`);
+    else aliases.set(m[3] || base.split(".").pop(), base);
+  }
+  return { me, expand };
+}
+const exFind = (name) => { // the file of the longest known prefix, never falling back to a bare root
+  const parts = name.split(".");
+  for (let n = parts.length; n >= Math.min(2, parts.length); n--) { const hit = exMods.get(parts.slice(0, n).join(".")); if (hit) return hit; }
+  return null;
+};
+function exTemplatesOf(f, text) { // its colocated foo.html.heex and the templates its embed_templates names
+  const dir = path.posix.dirname(f), twin = f.replace(/\.exs?$/, ".html.heex"), out = fileSet.has(twin) ? [twin] : [];
+  for (const m of text.matchAll(/\bembed_templates\(?\s*"([^"]+)"/g)) {
+    const re = globRe(path.posix.normalize(`${dir}/${m[1]}`));
+    for (const g of files) if (g.endsWith(".heex") && re.test(g.replace(/\.heex$/, "").replace(/\.\w+$/, ""))) out.push(g);
+  }
+  return out;
+}
+const heexHost = new Map(); // template -> the module file that renders it, whose aliases its names go through
+for (const f of files) if (langOf(f) === "ex" && !f.endsWith(".heex")) for (const g of exTemplatesOf(f, src.get(f))) if (!heexHost.has(g)) heexHost.set(g, f);
+function exImports(f, text) {
+  const local = new Set(), external = new Set(), heex = f.endsWith(".heex"), host = heex && heexHost.get(f);
+  const code = heex ? heexCode(text) : exStrip(text), { expand } = exScope(host ? exStrip(src.get(host)) : code);
+  // the A in `alias A.{B, C}` is a prefix, not a use of A
+  for (const m of code.replace(/(?:__MODULE__|[A-Z]\w*)(?:\.[A-Z]\w*)*\.\{/g, "{").matchAll(/(?<![\w.:@])(?:__MODULE__|[A-Z]\w*)(?:\.[A-Z]\w*)*/g)) {
+    const name = expand(m[0]), hit = exFind(name);
+    if (hit) local.add(hit); else if (name !== "__MODULE__") external.add(name.split(".")[0]); // Stripe.Charge is Stripe's even beside a local Stripe.Mock
+  }
+  if (!heex) for (const g of exTemplatesOf(f, text)) local.add(g);
+  return { local: [...local].filter((x) => x !== f), external: [...external] };
+}
+// C#: an index of the types each file declares (class, struct, interface, record, enum, delegate), by full name (the
+// namespace, then any type around it) and generic arity, so Result and Result<T> are told apart. A partial type keeps
+// every file it is written in; a `file class` is only its own file's. A file reaches a type by bare name in the types it
+// declares, its own namespace and the ones above it, through `using` lines (relative to the namespace they sit in),
+// aliases and `using static`, through global usings (`global using` in the project's code, <Using> in its .csproj and
+// in the nearest Directory.Build.props), and by qualified name (`Billing.Invoice`, `global::Shop.Money`). `[Audit]`
+// finds AuditAttribute. An extension method links a file that calls `.AddShop(` with a fitting number of arguments
+// through a namespace it imports.
+// Only code names things: comments, preprocessor lines and strings (regular, verbatim, raw; interpolated ones keep the
+// code in their holes) are taken out first, in one pass, and only the first branch of an #if is read. A member
+// (`x.Order`), a call (`Order()`), a named argument or property pattern (`Order: 1`), an assignment (`Order = 1`), a
+// value in an expression (`return Order;`, `Order > 0`), a declared name (`int Order;`) and an enum member are not types.
+// Outside: a `using` of a namespace the repo doesn't own (none of its types, or declared outside every project's root
+// namespace, as `Microsoft.Extensions.DependencyInjection` often is), and an unknown qualified type (`new Stripe.Charge()`),
+// named as written. Not read: razor/cshtml, source generators, C# 14 `extension` blocks, nested types reached through a
+// base class, attributes on lambdas.
+const CS_STR = /(\$*)(@?)(\$*)"/y;
+// From a quote (or the $ and @ before it) to just past the closing quote. Holes are the code of interpolated strings.
+function csString(text, i) {
+  CS_STR.lastIndex = i;
+  const m = CS_STR.exec(text);
+  if (!m) return null;
+  const n = text.length, dollars = m[1].length + m[3].length, verbatim = !!m[2], at = i + m[0].length - 1, holes = [];
+  let q = 0;
+  while (text[at + q] === '"') q++;
+  if (q === 2) return { end: at + 2, holes, body: "" }; // ""
+  let j = at + q, body = "";
+  if (q >= 3) { // raw: closes on as many quotes as it opened with; holes open on as many braces as there are $
+    const close = '"'.repeat(q), open = "{".repeat(Math.max(dollars, 1));
+    while (j < n && !text.startsWith(close, j)) {
+      if (dollars && text.startsWith(open, j)) {
+        let r = 0; while (text[j + r] === "{") r++;
+        const e = csHoleEnd(text, j + r);
+        holes.push({ from: j + r, to: e });
+        j = e; for (let k = 0; k < dollars && text[j] === "}"; k++) j++;
+        continue;
+      }
+      body += text[j++];
+    }
+    return { end: Math.min(j + q, n), holes, body };
+  }
+  while (j < n) {
+    const c = text[j];
+    if (c === "\\" && !verbatim) { body += text.slice(j, j + 2); j += 2; continue; }
+    if (c === '"') { if (verbatim && text[j + 1] === '"') { body += '"'; j += 2; continue; } return { end: j + 1, holes, body }; }
+    if (dollars && (c === "{" || c === "}") && text[j + 1] === c) { body += c; j += 2; continue; } // {{ and }} are text
+    if (dollars && c === "{") { const e = csHoleEnd(text, j + 1); holes.push({ from: j + 1, to: e }); j = e + 1; continue; }
+    if (c === "\n" && !verbatim) break; // a regular string can't cross a line
+    body += c; j++;
+  }
+  return { end: Math.min(j, n), holes, body };
+}
+function csHoleEnd(text, i) { // the } that closes a hole, past strings and chars inside it
+  for (let d = 1; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"' || ((c === "$" || c === "@") && /^[$@]*"/.test(text.slice(i, i + 4)))) { const s = csString(text, i); if (s) { i = s.end - 1; continue; } }
+    if (c === "'") { const e = csCharEnd(text, i); if (e) { i = e - 1; continue; } }
+    if (c === "{") d++; else if (c === "}" && --d === 0) return i;
+  }
+  return text.length;
+}
+function csCharEnd(text, i) { // just past 'x', '\'', '\u0041'; 0 when it isn't a char literal
+  const j = text[i + 1] === "\\" ? text.indexOf("'", i + 3) : text[i + 2] === "'" ? i + 2 : -1;
+  return j > i && j - i <= 12 ? j + 1 : 0;
+}
+// Only the first branch of each #if is kept: two branches that each open `class A : B {` would leave a brace unclosed.
+function csIfFirst(text) {
+  if (!text.includes("#")) return text;
+  const stack = [];
+  let skip = false;
+  return text.split("\n").map((l) => {
+    const d = l.match(/^\s*#\s*(if|elif|else|endif)\b/);
+    if (d) {
+      if (d[1] === "if") stack.push(skip);
+      else if (d[1] === "endif") skip = stack.length ? stack.pop() : false;
+      else if (stack.length) skip = true;
+      return l;
+    }
+    return skip ? "" : l;
+  }).join("\n");
+}
+// The code with comments, preprocessor lines and strings taken out (a string leaves "" and the code of its holes),
+// and the text of the strings, for SQL.
+function csScan(text) {
+  let code = "";
+  const strings = [], n = text.length;
+  for (let i = 0; i < n; ) {
+    const c = text[i];
+    if (c === "/" && text[i + 1] === "/") { const e = text.indexOf("\n", i); i = e < 0 ? n : e; code += " "; continue; }
+    if (c === "/" && text[i + 1] === "*") { const e = text.indexOf("*/", i + 2); i = e < 0 ? n : e + 2; code += " "; continue; }
+    if (c === "#" && /^[ \t]*$/.test(text.slice(text.lastIndexOf("\n", i - 1) + 1, i))) { const e = text.indexOf("\n", i); i = e < 0 ? n : e; continue; } // #if, #region, #nullable
+    if (c === "'") { const e = csCharEnd(text, i); if (e) { code += "' '"; i = e; continue; } }
+    if (c === '"' || c === "$" || c === "@") {
+      const s = csString(text, i);
+      if (s) {
+        strings.push(s.body);
+        code += '""';
+        for (const h of s.holes) { const inner = csScan(text.slice(h.from, h.to)); code += ` (${inner.code}) `; strings.push(...inner.strings); }
+        i = s.end;
+        continue;
+      }
+    }
+    code += c; i++;
+  }
+  return { code, strings };
+}
+const CS_TYPE_WORDS = new Set(["class", "struct", "interface", "record", "enum", "delegate", "namespace"]);
+// Words before a name that aren't its type: modifiers and keywords. After any other word the name is being declared.
+const CS_NOT_TYPE = new Set(("abstract as async await base case checked class const default delegate do else enum event explicit extern file fixed goto " +
+  "implicit in interface internal is lock namespace new not operator or and out override params partial private protected public readonly record ref " +
+  "required return scoped sealed sizeof static struct switch throw typeof unchecked unsafe using virtual volatile when where with yield nameof").split(" "));
+// A type argument list holds names, dots, commas, ?, [] and (tuples): never &, |, +, !, =, ; or braces, so `a < b && c > d`
+// isn't one.
+const CS_GEN = String.raw`<[^<>;{}=&|+!]*(?:<[^<>;{}=&|+!]*(?:<[^<>;{}=&|+!]*>[^<>;{}=&|+!]*)*>[^<>;{}=&|+!]*)*>`;
+const CS_GEN_AT = new RegExp(CS_GEN, "y");
+const csBack = (code, gt) => { for (let i = gt, d = 0; i >= 0; i--) { if (code[i] === ">") d++; else if (code[i] === "<" && --d === 0) return i; } return gt; }; // the < of a >
+// The arguments between the ( at `open` and its ), split at the commas of that level (not those of Dictionary<K, V>).
+function csArgs(code, open) {
+  const out = [];
+  let d = 0, from = open + 1;
+  for (let i = open; i < code.length; i++) {
+    const c = code[i];
+    if (c === "<") { CS_GEN_AT.lastIndex = i; const g = CS_GEN_AT.exec(code); if (g) { i += g[0].length - 1; continue; } }
+    if ("([{".includes(c)) d++;
+    else if (")]}".includes(c) && --d === 0) { out.push(code.slice(from, i)); break; }
+    else if (c === "," && d === 1) { out.push(code.slice(from, i)); from = i + 1; }
+  }
+  return out.map((x) => x.trim()).filter((x, i, all) => x || all.length > 1);
+}
+const csArity = (gen) => { // Pair<int, Dictionary<string, int>> has two
+  if (!gen) return 0;
+  let d = 0, n = 1;
+  for (const c of gen.slice(1, -1)) { if (c === "<" || c === "(" || c === "[") d++; else if (c === ">" || c === ")" || c === "]") d--; else if (c === "," && !d) n++; }
+  return n;
+};
+const CS_DECL = new RegExp(String.raw`\bnamespace\s+((?:global::)?[\w.]+)\s*([;{])|\b(class|struct|interface|record|enum)\s+(?:(?:class|struct)\s+)?@?([A-Za-z_]\w*)\s*(${CS_GEN})?|\bdelegate\s+[^;{}()=]*?\b([A-Za-z_]\w*)\s*(${CS_GEN})?\s*\(|[{};]`, "g");
+const CS_USING = /(?<![\w.])(global\s+)?using\s+(static\s+)?(?:@?(\w+)\s*=\s*)?((?:global::)?[\w.]+)\s*(<[^;]*>)?\s*;/g;
+const CS_FILE_LOCAL = /(?:^|[^\w.@])file\s+(?:(?:public|internal|static|sealed|abstract|partial|readonly|unsafe|ref)\s+)*$/;
+// The members of an enum body: the name after { or each comma of that level, past any attributes. Their values
+// (`Big = Limits.Max`) and attributes stay code.
+function csEnumMembers(code, from, to, cuts) {
+  let d = 0, expect = true;
+  for (let i = from + 1; i < to; i++) {
+    const c = code[i];
+    if (c === "[" && d === 0 && expect) { let k = 0; for (; i < to; i++) { if (code[i] === "[") k++; else if (code[i] === "]" && !--k) break; } continue; }
+    if ("([{".includes(c)) d++;
+    else if (")]}".includes(c)) d--;
+    else if (c === "," && d === 0) expect = true;
+    else if (expect && d === 0 && /[A-Za-z_@]/.test(c)) { let e = i; while (e < to && /[\w@]/.test(code[e])) e++; cuts.push([i, e]); i = e - 1; expect = false; }
+  }
+}
+// Where an attribute's name stands: just inside [ or after a comma of that section, past a target (`assembly:`).
+// A [ counts only where a statement or member can start, so an indexer (xs[0]) or a collection (= [1, 2]) doesn't.
+function csAttrHeads(code) {
+  const heads = new Set();
+  for (let i = code.indexOf("["); i >= 0; i = code.indexOf("[", i + 1)) {
+    let p = i - 1;
+    while (p >= 0 && /\s/.test(code[p])) p--;
+    if (p >= 0 && !"{};](,".includes(code[p])) continue;
+    for (let j = i + 1, d = 0, expect = true; j < code.length; j++) {
+      const c = code[j];
+      if (d === 0 && c === "]") break;
+      if ("([{".includes(c)) { d++; expect = false; }
+      else if (")]}".includes(c)) d--;
+      else if (d === 0 && c === ",") expect = true;
+      else if (d === 0 && expect && /[A-Za-z_@]/.test(c)) {
+        let e = j; while (e < code.length && /[\w@]/.test(code[e])) e++;
+        let k = e; while (/\s/.test(code[k] || "")) k++;
+        if (code[k] === ":" && code[k + 1] !== ":") { j = k; continue; } // [assembly: X], [return: X]
+        heads.add(j); expect = false; j = e - 1;
+      }
+    }
+  }
+  return heads;
+}
+// One walk over the code: the namespaces and types it declares, its using lines, its extension methods, and the code
+// left to read for names (using lines, namespace lines and enum members blanked).
+function csWalk(text) {
+  const { code, strings } = csScan(csIfFirst(text));
+  const types = [], spaces = new Set(), usings = [], exts = [], cuts = [], nsAt = [];
+  let fileNs = "", pending = null;
+  const stack = [];
+  const nsNow = () => stack.findLast((x) => x.kind === "ns")?.name ?? fileNs;
+  for (const m of code.matchAll(CS_DECL)) {
+    if (m[1]) {
+      const name = m[1].replace(/^global::/, ""), full = nsNow() ? `${nsNow()}.${name}` : name;
+      spaces.add(full); cuts.push([m.index, m.index + m[0].length - 1]);
+      if (m[2] === ";") fileNs = full; else stack.push({ kind: "ns", name: full });
+      nsAt.push({ at: m.index, ns: full });
+      continue;
+    }
+    const name = m[4] || m[6];
+    if (name) {
+      if (CS_NOT_TYPE.has(name) || name === "where") continue; // `where T : class` then `where U : …`
+      const outer = stack.findLast((x) => x.kind !== "other"), inType = outer && outer.kind !== "ns";
+      const prefix = inType ? outer.name : nsNow(), full = prefix ? `${prefix}.${name}` : name;
+      const fileLocal = (inType && outer.fileLocal) || CS_FILE_LOCAL.test(code.slice(Math.max(m.index - 80, 0), m.index));
+      types.push({ full, arity: csArity(m[5] || m[7]), ns: nsNow(), fileLocal });
+      if (m[4]) pending = { kind: m[3] === "enum" ? "enum" : "type", name: full, fileLocal };
+      continue;
+    }
+    if (m[0] === "{") { stack.push({ ...(pending || { kind: "other" }), from: m.index }); pending = null; }
+    else if (m[0] === "}") { const top = stack.pop(); if (top?.kind === "enum") csEnumMembers(code, top.from, m.index, cuts); if (top?.kind === "ns") nsAt.push({ at: m.index, ns: nsNow() }); }
+    else pending = null; // `record Money(decimal Amount);` has no body
+  }
+  if (!spaces.size) spaces.add("");
+  const nsOf = (at) => nsAt.findLast((x) => x.at <= at)?.ns ?? "";
+  for (const m of code.matchAll(CS_USING)) {
+    usings.push({ global: !!m[1], static: !!m[2], alias: m[3] || null, target: m[4].replace(/^global::/, ""), arity: csArity(m[5]), ns: nsOf(m.index) });
+    cuts.push([m.index, m.index + m[0].length]);
+  }
+  // Name<T>(this X x, …), read back from the (. Not a call that passes `this as X` or `this is X`.
+  for (const m of code.matchAll(/\(\s*this\s+(?!(?:is|as|switch|with|and|or|not)\b)[@\w]/g)) {
+    let i = m.index - 1, gen = "";
+    while (/\s/.test(code[i] || "")) i--;
+    if (code[i] === ">") { const lt = csBack(code, i); gen = code.slice(lt, i + 1); i = lt - 1; while (/\s/.test(code[i] || "")) i--; }
+    let s0 = i; while (s0 >= 0 && /\w/.test(code[s0])) s0--; // read back, not code.slice(0, i).match(/\w+$/): that rescans the file per method
+    const name = s0 < i ? code.slice(s0 + 1, i + 1) : undefined;
+    if (!name || CS_NOT_TYPE.has(name)) continue;
+    const params = csArgs(code, m.index).slice(1); // past the `this` one
+    const max = params.some((x) => /^params\b/.test(x)) ? Infinity : params.length, min = params.filter((x) => !/^params\b/.test(x) && !/=/.test(x)).length;
+    exts.push({ ns: nsOf(m.index), name, arity: csArity(gen), min, max });
+  }
+  const chars = code.split("");
+  for (const [a, b] of cuts) for (let i = a; i < b; i++) if (chars[i] !== "\n") chars[i] = " ";
+  return { code: chars.join(""), strings, types, spaces: [...spaces], usings, exts };
+}
+// file -> walk; full name -> [{ file, arity }]; every namespace; namespaces holding a type; ns -> method -> [ext]
+const csInfo = new Map(), csTypes = new Map(), csSpaces = new Set(), csTypeSpaces = new Set(), csExt = new Map();
+for (const f of files) if (langOf(f) === "cs") {
+  const w = csWalk(src.get(f));
+  csInfo.set(f, w);
+  for (const t of w.types) if (!t.fileLocal) { (csTypes.get(t.full) || csTypes.set(t.full, []).get(t.full)).push({ file: f, arity: t.arity }); csTypeSpaces.add(t.ns); }
+  for (const ns of w.spaces) for (let p = ns; p; p = p.slice(0, Math.max(p.lastIndexOf("."), 0))) csSpaces.add(p);
+  for (const x of w.exts) { const by = csExt.get(x.ns) || csExt.set(x.ns, new Map()).get(x.ns); (by.get(x.name) || by.set(x.name, []).get(x.name)).push({ ...x, file: f }); }
+}
+// Projects: a file belongs to the nearest folder with a .csproj. Global usings come from that project's code, its
+// .csproj and the nearest Directory.Build.props, as MSBuild reads them. Each project's name (and RootNamespace) is a
+// root of the namespaces the repo owns.
+const csprojs = repoFiles.filter((f) => f.endsWith(".csproj")), csprojDirs = new Set(csprojs.map((f) => path.posix.dirname(f)));
+const csProps = new Set(repoFiles.filter((f) => path.posix.basename(f) === "Directory.Build.props").map((f) => path.posix.dirname(f)));
+const csUp = (dir, has) => { for (let d = dir; ; d = path.posix.dirname(d)) { if (has.has(d)) return d; if (d === "." || d === "/" || d === "") return null; } };
+const csProjectOf = (f) => csUp(path.posix.dirname(f), csprojDirs) ?? "";
+const csXml = (rel) => { try { return readConfig(rel); } catch { return ""; } };
+const csRoots = new Set();
+for (const p of csprojs) {
+  csRoots.add(path.posix.basename(p, ".csproj"));
+  for (const m of csXml(p).matchAll(/<(?:RootNamespace|AssemblyName)>\s*([\w.]+)\s*</g)) csRoots.add(m[1]);
+}
+const csUnderRoot = (ns) => [...csRoots].some((r) => ns === r || ns.startsWith(r + ".") || r.startsWith(ns + "."));
+// Does the repo own this namespace? Beside projects: one of theirs. Without any: one that holds a type of the repo's.
+const csOwns = (ns) => (csRoots.size ? csSpaces.has(ns) && csUnderRoot(ns) : csTypeSpaces.has(ns));
+const csGlobals = new Map(); // project dir -> { usings, statics, aliases }
+function csMsbuildUsings(rel, g) {
+  for (const m of csXml(rel).matchAll(/<Using\b([^>]*)>/g)) {
+    const attr = (k) => (m[1].match(new RegExp(`\\b${k}\\s*=\\s*["']([^"']*)["']`, "i")) || [])[1];
+    const inc = attr("Include");
+    if (!inc) continue;
+    if (attr("Alias")) g.aliases.set(attr("Alias"), { target: inc.replace(/<.*$/, ""), arity: csArity(inc.match(/<.*>$/)?.[0]) });
+    else if (/^true$/i.test(attr("Static") || "")) g.statics.add(inc); else g.usings.add(inc);
+  }
+}
+function csGlobalsOf(proj) {
+  if (csGlobals.has(proj)) return csGlobals.get(proj);
+  const g = { usings: new Set(), statics: new Set(), aliases: new Map(), outside: [] };
+  csGlobals.set(proj, g);
+  for (const p of csprojs) if (path.posix.dirname(p) === (proj || ".")) csMsbuildUsings(p, g);
+  const props = csUp(proj || ".", csProps);
+  if (props !== null) csMsbuildUsings(path.posix.join(props, "Directory.Build.props"), g);
+  // MSBuild's <Using> lines have no file of their own: someone else's namespace there is outside for every file.
+  g.outside = [...g.usings, ...g.statics].filter((ns) => !csTypes.has(ns) && !(csSpaces.has(ns) && csOwns(ns)));
+  for (const [f, w] of csInfo) if (csProjectOf(f) === proj) for (const u of w.usings) if (u.global) {
+    if (u.alias) g.aliases.set(u.alias, { target: u.target, arity: u.arity }); else if (u.static) g.statics.add(u.target); else g.usings.add(u.target);
+  }
+  return g;
+}
+const csPrefixes = (ns) => { const out = []; for (let p = ns; ; p = p.slice(0, Math.max(p.lastIndexOf("."), 0))) { out.push(p); if (!p) return out; } };
+const csJoin = (a, b) => (a ? `${a}.${b}` : b);
+const csHas = (full, arity) => { const list = csTypes.get(full); return !!list && (arity == null || list.some((x) => x.arity === arity)); };
+const CS_CHAIN = /(?<![\w.@$])(global::)?@?[A-Za-z_]\w*(?:\s*\.\s*@?[A-Za-z_]\w*)*/g;
+// After a bare name: what only a value can be followed by (an end, an operator), not a type.
+const CS_VALUE_NEXT = /^\s*(?:;|==|!=|&&|\|\||\?\?|<=|>=|[-+*/%^]|\s>\s|\s\?\s)/;
+function csImports(f, text) {
+  const w = src.get(f) === text && csInfo.has(f) ? csInfo.get(f) : csWalk(text);
+  const proj = csProjectOf(f), g = csGlobalsOf(proj), local = new Set(), external = new Set();
+  // A using inside a namespace is read from there first: `namespace Shop { using Billing; }` is Shop.Billing.
+  const resolved = (u) => csPrefixes(u.ns).map((p) => csJoin(p, u.target)).find((t) => csTypes.has(t) || csSpaces.has(t)) ?? u.target;
+  const mine = w.usings.map((u) => ({ ...u, full: resolved(u) }));
+  const usings = [...new Set([...mine.filter((u) => !u.alias && !u.static).map((u) => u.full), ...g.usings])];
+  // Where each using is in force, as C# looks names up: namespace by namespace from the inside out, a namespace's own
+  // types first, then the aliases and usings written inside that namespace's block, so `namespace Shop.Api { using
+  // Billing; }` finds Billing.Order before Shop.Order. File-level and global usings come last, after every namespace.
+  const levelOf = (p) => {
+    const own = mine.filter((u) => u.ns === p), top = p === "";
+    return {
+      p,
+      aliases: new Map([...(top ? g.aliases : []), ...own.filter((u) => u.alias).map((u) => [u.alias, { target: u.full, arity: u.arity }])]),
+      usings: [...new Set([...own.filter((u) => !u.alias && !u.static).map((u) => u.full), ...(top ? g.usings : [])])],
+      statics: [...new Set([...own.filter((u) => u.static && !u.alias).map((u) => u.full), ...(top ? g.statics : [])])],
+    };
+  };
+  const levels = [...new Set(w.spaces.flatMap(csPrefixes))].filter(Boolean).map(levelOf).concat(levelOf(""));
+  // The files of a type with that arity: the ones in this project when there are any (two projects can each declare
+  // App.Program). No type of that arity, no arrow: a local Result<T> isn't someone else's Result.
+  const add = (full, arity) => {
+    const list = (csTypes.get(full) || []).filter((x) => arity == null || x.arity === arity);
+    const ours = list.filter((x) => csProjectOf(x.file) === proj);
+    for (const x of ours.length ? ours : list) if (x.file !== f) local.add(x.file);
+  };
+  const lookup = (full, arity) => (csHas(full, arity) ? { type: full } : csSpaces.has(full) ? { ns: full } : null);
+  const memo = new Map();
+  // Where a bare name is looked for: the types this file declares (inner first), then its namespace and those above it.
+  const nested = w.types.map((t) => t.full).sort((a, b) => b.length - a.length);
+  const above = [...new Set([...nested, ...w.spaces.flatMap(csPrefixes)])];
+  const first = (name, arity) => { // what a bare name means here: a type, a namespace, or nothing of ours
+    const key = `${name}/${arity}`;
+    if (memo.has(key)) return memo.get(key);
+    let r = null;
+    for (const t of nested) if (!r && csHas(csJoin(t, name), arity)) r = { type: csJoin(t, name) };
+    for (const l of levels) {
+      if (r) break;
+      if (csHas(csJoin(l.p, name), arity)) { r = { type: csJoin(l.p, name) }; break; }
+      if (l.aliases.has(name)) { const a = l.aliases.get(name); r = lookup(a.target, a.arity); if (r?.type) r = { ...r, arity: a.arity }; if (r) break; }
+      for (const u of l.usings) if (!r && csHas(`${u}.${name}`, arity)) r = { type: `${u}.${name}` };
+      for (const s of l.statics) if (!r && csHas(`${s}.${name}`, arity)) r = { type: `${s}.${name}` };
+    }
+    for (const p of above) if (!r && csSpaces.has(csJoin(p, name))) r = { ns: csJoin(p, name) };
+    memo.set(key, r);
+    return r;
+  };
+  // The using lines themselves: a namespace the repo doesn't own is outside; a static or aliased type of ours is used.
+  for (const u of mine) {
+    const hit = lookup(u.full, null);
+    if (!hit || (hit.ns && !csOwns(hit.ns))) external.add(u.target);
+    if (hit?.type && (u.static || u.alias) && !u.global) add(hit.type, u.alias ? u.arity : null);
+  }
+  for (const ns of g.outside) external.add(ns);
+  const code = w.code, heads = csAttrHeads(code);
+  for (const m of code.matchAll(CS_CHAIN)) {
+    const parts = m[0].replace(/^global::/, "").replace(/[\s@]/g, "").split(".");
+    const attr = heads.has(m.index), end = m.index + m[0].length, after = code.slice(end, end + 200);
+    const gen = attr ? null : after.match(new RegExp(`^\\s*(${CS_GEN})`)), arity = gen ? csArity(gen[1]) : 0;
+    let cur = null, hit = null;
+    for (let k = 0; k < parts.length; k++) {
+      // a name before a dot has no type arguments (a < would have ended the chain); the last has those written after it
+      const last = k === parts.length - 1, a = last ? (attr ? null : arity) : 0, names = attr && last ? [parts[k] + "Attribute", parts[k]] : [parts[k]];
+      let next = null;
+      for (const name of names) if (!next) next = k === 0 ? (m[1] ? lookup(name, a) : first(name, a)) : lookup(`${cur.type || cur.ns}.${name}`, a);
+      if (!next || (cur?.type && !next.type)) break; // past a type, only its nested types
+      cur = next;
+      if (cur.type) hit = { full: cur.type, k, arity: cur.arity ?? a };
+    }
+    const tail = gen ? after.slice(gen[0].length) : after;
+    if (!hit) { // someone else's type, written out in full: new Stripe.ChargeService(), global::X.Y z
+      const lead = code.slice(Math.max(m.index - 40, 0), m.index), made = /\bnew\s*$/.test(lead);
+      if (parts.length > 1 && /^[A-Z]/.test(parts[0]) && !first(parts[0], null) && (made || !/^\s*\(/.test(tail))
+        && (m[1] || made || /\b(?:is|as)\s*$|\btypeof\s*\(\s*$|[<:]\s*$/.test(lead) || /^\s+@?[A-Za-z_]\w*\s*(?:[;=,){]|=>)/.test(tail))) external.add(parts.join("."));
+      continue;
+    }
+    let b = m.index - 1;
+    while (b >= 0 && /\s/.test(code[b])) b--;
+    let w0 = b; while (w0 >= 0 && /\w/.test(code[w0])) w0--;
+    const before = code.slice(Math.max(m.index - 120, 0), m.index), prevWord = w0 < b ? code.slice(w0 + 1, b + 1) : undefined;
+    if (prevWord && CS_TYPE_WORDS.has(prevWord)) continue; // the name being declared
+    if (hit.k === parts.length - 1 && !attr) {
+      if (/^\s*\(/.test(tail) && !/\b(?:new|operator)\s*$/.test(before)) continue; // a call, or a method's name
+      if (/^\s*:(?!:)/.test(tail) && /[[({,]\s*$/.test(before)) continue; // a named argument, a property pattern { Order: 1 }
+      if (/^\s*=(?![=>])/.test(tail)) continue; // Order = 1: assigned to, so a member or a variable
+      if (CS_VALUE_NEXT.test(tail) && !/\b(?:is|as)\s*$/.test(before) && !/:\s*$/.test(before)) continue; // return Order; Order > 0
+      if (/^\s*(?:=>|[{;,)])/.test(tail) && (/(?:(?<!=)>|[?\]])\s*$/.test(before) || (prevWord && !CS_NOT_TYPE.has(prevWord) && /\w\s+$/.test(before)))) continue; // int Order;
+    }
+    add(hit.full, hit.arity);
+  }
+  // Extension methods: `.AddShop(` where a namespace in view declares one taking that many arguments (and type
+  // arguments, when the call spells them out): `locks.Remove(key)` isn't `Remove<TC>(this Entity e)`.
+  const seen = [...new Set([...w.spaces.flatMap(csPrefixes), ...usings])].map((ns) => csExt.get(ns)).filter(Boolean);
+  if (seen.length) for (const m of code.matchAll(new RegExp(String.raw`\.\s*(\w+)\s*(${CS_GEN})?\s*\(`, "g"))) {
+    let n = -1;
+    for (const by of seen) for (const x of by.get(m[1]) || []) {
+      if (n < 0) n = csArgs(code, m.index + m[0].length - 1).length;
+      if (x.file !== f && n >= x.min && n <= x.max && (!m[2] || csArity(m[2]) === x.arity)) local.add(x.file);
+    }
+  }
+  return { local: [...local], external: [...external] };
+}
+const importsOf = { js: jsImports, jvm: jvmImports, py: pyImports, cpp: cppImports, go: goImports, rs: rsImports, php: phpImports, ex: exImports, cs: csImports };
 const scanImports = (f, text) => importsOf[langOf(f)]?.(f, text) ?? { local: [], external: [] };
 
 // 3b. Tables: read from Drizzle (pgTable/mysqlTable/sqliteTable), JPA @Entity classes, SQL CREATE TABLE and Prisma models.
@@ -206,7 +1101,15 @@ function block(text, open) { // the text between the bracket at `open` and its m
   return "";
 }
 const tables = new Map();
-const addTable = (t) => { if (!tables.has(t.name)) tables.set(t.name, t); else { const o = tables.get(t.name); for (const c of t.columns) if (!o.columns.some((x) => x.n === c.n)) o.columns.push(c); o.refs.push(...t.refs); } };
+// Ecto tables keep every schema file that maps them (App.User and App.Admin.UserView can both be `schema "users"`).
+const addTable = (t) => {
+  if (t.ecto) t.exFiles = new Set([t.file]);
+  if (!tables.has(t.name)) return tables.set(t.name, t);
+  const o = tables.get(t.name);
+  for (const c of t.columns) if (!o.columns.some((x) => x.n === c.n)) o.columns.push(c);
+  o.refs.push(...t.refs);
+  if (t.ecto) { o.ecto = true; (o.exFiles ||= new Set()).add(t.file); if (t.sym) (o.alsoSyms ||= []).push(t.sym); }
+};
 for (const f of files) {
   const text = src.get(f);
   if (langOf(f) === "js") for (const m of text.matchAll(/export\s+const\s+(\w+)\s*=\s*(?:pg|mysql|sqlite)Table\(\s*["'`](\w+)["'`]\s*,\s*\{/g)) {
@@ -243,11 +1146,95 @@ for (const f of files) {
     }
     addTable({ name, columns: cols, refs, file: f, sym: cls, entity: true });
   }
+  if (langOf(f) === "ex" && !f.endsWith(".heex") && /^\s*schema\s*\(?\s*"/m.test(text)) ectoSchemas(f, text);
 }
-// SQL migrations and Prisma schemas were collected alongside source files.
-for (const f of schemaFiles.sort()) {
-  const text = fs.readFileSync(path.join(repo, f), "utf8");
-  if (f.endsWith(".sql")) for (const m of text.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?(?:["`]?\w+["`]?\.)?["`]?(\w+)["`]?\s*\(/gi)) {
+// timestamps(inserted_at: :created_at, updated_at: false, type: :utc_datetime) -> its columns
+function exStamps(t) {
+  const type = (t.match(/\btype:\s*:(\w+)/) || [, "naive_datetime"])[1], out = [];
+  for (const k of ["inserted_at", "updated_at"]) {
+    const v = (t.match(new RegExp(`\\b${k}:\\s*(false|:\\w+|"\\w+")`)) || [])[1];
+    if (v !== "false") out.push({ n: v ? v.replace(/[":]/g, "") : k, t: type, k: "" });
+  }
+  return out;
+}
+// Ecto: `schema "t" do` blocks (fields, belongs_to, timestamps, embeds) in the module that holds them. Blocks end
+// at the `end` with the same indent, as `mix format` writes them.
+function ectoSchemas(f, text) {
+  const lines = text.split("\n"), mods = exModsIn(text), { expand } = exScope(exStrip(text));
+  let at = 0;
+  for (const [i, line] of lines.entries()) {
+    const m = line.match(/^(\s*)schema\s*\(?\s*"(\w+)"/);
+    if (m) {
+      const sym = mods.filter((x) => x.at <= at).pop()?.name, head = text.slice(mods.filter((x) => x.at <= at).pop()?.at || 0, at);
+      const pk = head.match(/@primary_key\s+(false|\{\s*:(\w+)\s*,\s*:?([\w.]+))/);
+      const cols = pk?.[1] === "false" ? [] : [{ n: pk?.[2] || "id", t: pk?.[3] || "id", k: "pk" }], refs = [];
+      for (const raw of lines.slice(i + 1)) {
+        if (new RegExp(`^${m[1]}end\\b`).test(raw)) break;
+        const t = raw.trim(), opt = (k) => (t.match(new RegExp(`\\b${k}:\\s*:?(\\w+)`)) || [])[1];
+        let c;
+        if ((c = t.match(/^field\(?\s*:(\w+)\s*(?:,\s*(\{[^}]*\}|[:\w.]+))?/)) && opt("virtual") !== "true")
+          cols.push({ n: opt("source") || c[1], t: (c[2] || "string").replace(/^:/, ""), k: c[1] === pk?.[2] || opt("primary_key") === "true" ? "pk" : "" });
+        else if ((c = t.match(/^belongs_to\(?\s*:(\w+)\s*,\s*([A-Z][\w.]*)/))) {
+          refs.push(expand(c[2]));
+          if (opt("define_field") !== "false") cols.push({ n: opt("foreign_key") || `${c[1]}_id`, t: "→ " + c[2].split(".").pop(), k: "fk" });
+        } else if ((c = t.match(/^embeds_(?:one|many)\(?\s*:(\w+)/))) cols.push({ n: c[1], t: "embed", k: "" });
+        else if (/^timestamps\b/.test(t)) cols.push(...exStamps(t));
+      }
+      addTable({ name: m[2], columns: cols, refs, file: f, sym, ecto: true });
+    }
+    at += line.length + 1;
+  }
+}
+// Ecto migrations, replayed in file order: create / alter / drop / rename table, and add / modify / remove columns.
+// `def down` is skipped. Tables that a schema also declares merge into it.
+function ectoMigrations(migs) {
+  const live = new Map(), tab = (s) => (s.match(/table\(\s*(?::"?|")(\w+)/) || [])[1];
+  const open = (name, f) => live.get(name) || live.set(name, { cols: new Map(), refs: new Set(), file: f }).get(name);
+  for (const f of migs) {
+    let cur = null, curIndent = "", skip = null;
+    const lines = src.get(f).split("\n");
+    for (let li = 0; li < lines.length; li++) {
+      const raw = lines[li], indent = raw.match(/^\s*/)[0];
+      let t = raw.trim();
+      if (skip !== null) { if (indent === skip && /^end\b/.test(t)) skip = null; continue; }
+      if (/^def\s+down\b/.test(t)) { if (/\bdo\s*$/.test(t)) skip = indent; continue; }
+      if (cur && indent === curIndent && /^end\b/.test(t)) { cur = null; continue; }
+      let m;
+      if ((m = t.match(/^(create(?:_if_not_exists)?|alter)\s*\(?\s*table\(/))) {
+        // mix format breaks a long call: `create table(:users,` / `primary_key: false` / `) do`
+        while (li + 1 < lines.length && (t.match(/\(/g) || []).length > (t.match(/\)/g) || []).length) t += " " + lines[++li].trim();
+        const name = tab(t); if (!name) continue;
+        const fresh = !live.has(name); cur = open(name, f); curIndent = indent;
+        if (m[1] !== "alter" && fresh && !/primary_key:\s*false/.test(t)) cur.cols.set("id", { n: "id", t: "id", k: "pk" });
+        if (!/\bdo\s*$/.test(t)) cur = null;
+        continue;
+      }
+      if (/^drop(?:_if_exists)?\s*\(?\s*table\(/.test(t)) { live.delete(tab(t)); continue; }
+      if ((m = t.match(/^rename\s*\(?\s*table\(\s*(?::"?|")(\w+)"?\s*\)\s*,\s*to:\s*table\(\s*(?::"?|")(\w+)/))) {
+        if (live.has(m[1])) { live.set(m[2], live.get(m[1])); live.delete(m[1]); for (const x of live.values()) if (x.refs.delete(m[1])) x.refs.add(m[2]); }
+        continue;
+      }
+      if ((m = t.match(/^rename\s*\(?\s*table\(\s*(?::"?|")(\w+)"?\s*\)\s*,\s*:(\w+)\s*,\s*to:\s*:(\w+)/))) {
+        const x = live.get(m[1]), c = x?.cols.get(m[2]); if (c) { x.cols.delete(m[2]); x.cols.set(m[3], { ...c, n: m[3] }); }
+        continue;
+      }
+      if (!cur) continue;
+      if ((m = t.match(/^(add(?:_if_not_exists)?|modify)\(?\s*:(\w+)\s*,\s*(.*)$/))) {
+        const ref = (m[3].match(/^references\(\s*(?::"?|")(\w+)/) || [])[1];
+        if (ref) cur.refs.add(ref);
+        cur.cols.set(m[2], { n: m[2], t: ref ? "→ " + ref : (m[3].match(/^(\{[^}]*\}|:?\w+)/) || [, "?"])[1].replace(/^:/, ""), k: /primary_key:\s*true/.test(m[3]) ? "pk" : ref ? "fk" : "" });
+      } else if ((m = t.match(/^remove(?:_if_exists)?\(?\s*:(\w+)/))) cur.cols.delete(m[1]);
+      else if (/^timestamps\b/.test(t)) for (const c of exStamps(t)) cur.cols.set(c.n, c);
+    }
+  }
+  for (const [name, x] of live) addTable({ name, columns: [...x.cols.values()], refs: [...x.refs], file: x.file });
+}
+ectoMigrations(files.filter((f) => f.endsWith(".exs") && /^\s*use\s+Ecto\.Migration\b/m.test(src.get(f))).sort((a, b) => path.basename(a).localeCompare(path.basename(b))));
+// SQL migrations and Prisma schemas live outside the code files.
+const schemaFiles = repoFiles.filter((f) => /\.(sql|prisma)$/.test(f));
+// SQL CREATE TABLE: in .sql files, and in strings inside JS and Python code (node:sqlite, sqlite3, raw drivers).
+function sqlTables(f, text) {
+  for (const m of text.matchAll(/create\s+table\s+(?:if\s+not\s+exists\s+)?(?:["`]?\w+["`]?\.)?["`]?(\w+)["`]?\s*\(/gi)) {
     const cols = [], refs = [];
     for (const part of topLevel(block(text, m.index + m[0].length - 1))) {
       const r = part.match(/references\s+(?:["`]?\w+["`]?\.)?["`]?(\w+)/i); if (r) refs.push(r[1]);
@@ -257,6 +1244,11 @@ for (const f of schemaFiles.sort()) {
     }
     addTable({ name: m[1], columns: cols, refs, file: f, sql: true });
   }
+}
+for (const f of files) if (langOf(f) === "js" || langOf(f) === "py") sqlTables(f, src.get(f));
+for (const f of schemaFiles.sort()) {
+  const text = fs.readFileSync(path.join(repo, f), "utf8");
+  if (f.endsWith(".sql")) sqlTables(f, text);
   if (f.endsWith(".prisma")) for (const m of text.matchAll(/^model\s+(\w+)\s*\{([\s\S]*?)^\}/gm)) {
     const cols = [], refs = [];
     for (const line of m[2].split("\n")) {
@@ -269,21 +1261,92 @@ for (const f of schemaFiles.sort()) {
   }
 }
 // refs can name a table, a Drizzle variable or a JPA/Prisma class: normalise to table names
-const bySym = new Map([...tables.values()].filter((t) => t.sym).map((t) => [t.sym, t.name]));
+const bySym = new Map([...tables.values()].flatMap((t) => [t.sym, ...(t.alsoSyms || [])].filter(Boolean).map((s) => [s, t.name])));
 for (const t of tables.values()) t.refs = [...new Set(t.refs.map((r) => (tables.has(r) ? r : bySym.get(r))).filter((r) => r && r !== t.name))];
 
 // 4. A file's own summary: its opening comment or docstring, first sentence.
+// Legal banners are skipped whatever their first word ("ACME CONFIDENTIAL … Copyright (c) …"), but a summary that just
+// mentions licences ("Checks license keys") is kept. "summaryIgnore" (a regex, case-insensitive) drops the rest.
+const COMMENT = /^(?:\/\*\*?([\s\S]*?)\*\/|((?:\/\/[^\n]*\n?)+)|"""([\s\S]*?)"""|'''([\s\S]*?)'''|((?:#[^\n]*\n?)+))/;
+const BANNER = /^(copyright|licen[cs]e|spdx)|copyright\s*(\(c\)|©|\d{4})|©|all rights reserved|confidential|proprietary|licensed under|spdx-license|permission is hereby granted|this file is part of/i;
+// Comments for tools, not people: lint and type-check switches, editor modelines, coverage hints.
+const DIRECTIVE = /^(eslint|deno-lint|deno-fmt|tslint|jshint|jslint|biome-ignore|prettier-ignore|istanbul|c8|@ts-|ts-(no)?check|global |noinspection|pylint|mypy|type:|noqa|flake8|pragma|fmt:|-\*-|vim?:|@flow|@jsx|@refresh|@vitest-environment|@jest-environment|phpcs:|phpstan-|psalm-|<auto-generated|ReSharper (?:disable|restore))/; // lowercase, as tools write them: "Global …" is prose
+const DOC_TAG = /^@(description|file|fileoverview|overview)\b:?\s*/i;
+let summaryIgnore = null;
+try { if (model.summaryIgnore) summaryIgnore = new RegExp(model.summaryIgnore, "i"); }
+catch (e) { console.error(`summaryIgnore isn't a valid regex: ${e.message}`); process.exit(1); }
+// #[ORM\Entity( options: [ 'a' ] )]: code, though it starts like a # comment. Brackets nest, and strings may hold one.
+const PHP_STR = String.raw`'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*"`;
+const phpBrackets = (depth) => String.raw`\[(?:[^\[\]'"]|${PHP_STR}${depth ? "|" + phpBrackets(depth - 1) : ""})*\]`;
+const PHP_ATTR = new RegExp(String.raw`^(?:[ \t]*#${phpBrackets(4)})+`, "gm");
+// defined( 'ABSPATH' ) || exit;  or  if ( ! defined( 'ABSPATH' ) ) exit;  (or { exit; }), with the comment that explains it,
+// after it on the same line or on the line above.
+const PHP_GUARD = /(?:^[ \t]*(?:\/\/|#)[^\n]*\b(?:(?:accessed|called|loaded) directly|direct (?:file )?access)\b[^\n]*\n)?^[ \t]*(?:!?\s*\\?defined\s*\([^)]*\)\s*(?:\|\||&&|or\b|and\b)\s*(?:exit|die)\b[^;]*;|if\s*\(\s*!\s*\\?defined\s*\([^)]*\)\s*\)\s*(?:\{[^}]*\}|(?:exit|die|return)\b[^;]*;))(?:[ \t]*(?:(?:\/\/|#)[^\n]*|\/\*[^\n]*?\*\/))?/gim;
+// [Obsolete("x")], [Route("a/[controller]")]: attribute lines above a type, one level of brackets inside, strings allowed
+const CS_ATTR = /^[ \t]*\[(?:[^\[\]"]|"(?:\\.|[^"\\])*"|\[[^\[\]]*\])*\][ \t]*$/gm;
+// A run of /// lines becomes one // line: the text of <summary> (or all of it), crefs as their last name, tags dropped.
+// A /** */ block that holds XML doc tags is read the same way.
+const csDocs = (body) => body.replace(/(?:^[ \t]*\/\/\/[^\n]*(?:\n|$))+|^[ \t]*\/\*\*(?:(?!\*\/)[\s\S])*?<summary>[\s\S]*?\*\//gm, (run) => {
+  let t = run.startsWith("/**") || /^\s*\/\*\*/.test(run) ? run.replace(/^\s*\/\*\*|\*\/\s*$/g, "").replace(/^[ \t]*\* ?/gm, "") : run.replace(/^[ \t]*\/\/\/ ?/gm, "");
+  const s = t.match(/<summary>([\s\S]*?)<\/summary>/i);
+  if (s) t = s[1];
+  t = t.replace(/<(see|seealso)\b[^>]*?(?<!\/)>([\s\S]*?)<\/\1>/g, "$2") // <see cref="Foo">the foo client</see>: its text
+    .replace(/<(?:see|seealso)\s+href="([^"]*)"\s*\/>/g, "$1")
+    .replace(/<(?:see|seealso|paramref|typeparamref)\s+(?:cref|langword|name)="(?:\w:)?([^"]*)"\s*\/>/g, (m, x) => x.replace(/\{.*\}|\(.*\)/g, "").split(".").pop())
+    .replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
+  return t ? `// ${t}\n` : "";
+});
 function summaryOf(f, text) {
+  // LLVM banner headers carry a useful description between the file name and the rule.
+  const banner = text.match(/^\s*\/\/===+[- ]+\S+\.(?:cpp|h|td|cc|inc|hpp)\s*[-:]+\s*(.+?)\s*(?:-{2,}|-\*-|===|$)/m);
+  if (banner && !/^(?:copyright|spdx|[-=])/i.test(banner[1]) && banner.index < 8) return banner[1].trim().slice(0, 120);
   let body = text.replace(/^\s*(["']use (client|server)["'];?\s*)/, "");
   if (langOf(f) === "js") body = body.replace(/^\s*import[\s\S]*?from\s*["'][^"']+["'];?|^\s*import\s*["'][^"']+["'];?/gm, "");
+  else if (langOf(f) === "rs") body = body.replace(/^\s*#!?\[[^\n]*\]\s*$/gm, "").replace(/^\s*(pub\s+)?(use|mod|extern\s+crate)\s[^;{]*;\s*$/gm, "");
+  else if (langOf(f) === "go") body = body.replace(/^\/\/(go:build|\s*\+build|\s*Code generated)[^\n]*$/gm, "").replace(/^import\s*\([^)]*\)/m, "").replace(/^\s*(package|import)\s[^\n]*$/gm, "");
+  // PHP: the description sits on the class, below the open tag, declare(), namespace and use lines, attributes and the
+  // "direct access" guard WordPress files start with.
+  else if (langOf(f) === "php") body = body.replace(/^#![^\n]*\n/, "").replace(/^\s*<\?php\b/i, "").replace(PHP_ATTR, "").replace(PHP_GUARD, "").replace(/^\s*declare\s*\([^)]*\)\s*;|^\s*(namespace|use)\s[^;{]*(\{[^}]*\})?\s*;/gm, "");
+  // C#: the <summary> of the first type, below usings, the namespace line, #nullable and attributes
+  else if (langOf(f) === "cs") body = csDocs(body.replace(/^\uFEFF/, "").replace(/^\s*\/\/\s*<copyright\b[\s\S]*?<\/copyright>[^\n]*\n?/, "").replace(/^[ \t]*#[^\n]*$/gm, "").replace(/^[ \t]*(?:global\s+)?using\s[^;\n]*;[ \t]*$/gm, "")
+    .replace(/^[ \t]*namespace\s[^;{\n]*;?[ \t]*$/gm, "").replace(/^\s*\{[ \t]*$/m, "").replace(CS_ATTR, ""));
+  else if (langOf(f) === "ex") { // the @moduledoc, else the comments above or just inside the first defmodule
+    const d = text.match(/@moduledoc\s+~?[sS]?("""[\s\S]*?"""|"(?:\\.|[^"\\])*")/);
+    body = d ? (d[1].startsWith('"""') ? d[1] : `"""${d[1].slice(1, -1)}"""`) : f.endsWith(".heex") ? "" : body.replace(/^\s*defmodule[^\n]*\n/, "");
+  }
   else body = body.replace(/^\s*(package|import|from)\s[^\n]*$/gm, "").replace(/^#![^\n]*$/m, "");
-  body = body.replace(/^\s*(@\w+(\([^)]*\))?\s*)+(?=\/\*)/, "").trimStart();
+  // A PHP docblock often opens with a line that only repeats the declaration ("Class OrderSync"): not a summary.
+  const label = langOf(f) === "php" ? /^(?:(?:abstract|final)\s+)?(?:class|interface|trait|enum)\s+[\w\\]+\.?$/i : null;
+  // The run of comments at the top (annotations between them allowed), up to the first code.
+  const blocks = [];
+  for (let rest = body; blocks.length < 6; ) {
+    rest = rest.replace(/^\s*(@\w+(\([^)]*\))?\s*)+(?=\/\*)/, "").trimStart();
+    const m = rest.match(COMMENT);
+    if (!m) break;
+    let ls = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5]).split("\n").map((l) => l.trim().replace(/^(\/\/+!?|\*|#+)\s?/, "")).filter((l) => !label?.test(l.trim()));
+    // A WordPress plugin or theme header is a list of fields: its Description is the sentence.
+    if (label && ls.some((l) => /^(Plugin|Theme) Name:/i.test(l))) ls = [(ls.find((l) => /^Description:/i.test(l)) || "").replace(/^Description:\s*/i, "")];
+    blocks.push(ls);
+    rest = rest.slice(m[0].length);
+  }
+  const flat = (ls) => ls.filter((l) => !/^[-=*#/_~+ ]+$/.test(l)).join(" ").replace(/\s+/g, " ").trim(); // no ----- rules
+  const first = (t) => { const dot = t.search(/[.!?](\s|$)/); return dot > 15 ? t.slice(0, dot + 1) : t; };
+  // Judged on the sentence that would show: a real summary may credit someone's MIT code further down.
+  // Banners say so up front; a description that credits ported code mid-sentence keeps its place.
+  const skip = (t) => BANNER.test(first(t).slice(0, 60)) || DIRECTIVE.test(t) || summaryIgnore?.test(first(t));
   let s = "";
-  const m = body.match(/^(?:\/\*\*?([\s\S]*?)\*\/|((?:\/\/[^\n]*\n?)+)|"""([\s\S]*?)"""|'''([\s\S]*?)'''|((?:#[^\n]*\n?)+))/);
-  if (m) s = (m[1] || m[2] || m[3] || m[4] || m[5]).split("\n").map((l) => l.trim().replace(/^(\/\/+|\*|#+)\s?/, "")).filter((l) => !l.startsWith("@")).join(" ").replace(/\s+/g, " ").trim();
-  if (/^(copyright|license|spdx)/i.test(s)) s = "";
-  const dot = s.search(/[.!?](\s|$)/);
-  if (dot > 15) s = s.slice(0, dot + 1);
+  // A doc tag says what the file is for: @description (ApexDoc, JSDoc), @file / @fileoverview / @overview.
+  for (const ls of blocks) {
+    const i = ls.findIndex((l) => DOC_TAG.test(l));
+    if (i < 0) continue;
+    const end = ls.findIndex((l, j) => j > i && l.startsWith("@"));
+    const t = flat([ls[i].replace(DOC_TAG, ""), ...ls.slice(i + 1, end < 0 ? undefined : end)]);
+    if (t && !skip(t)) { s = t; break; }
+  }
+  // Otherwise the first comment that isn't a legal banner or ignored.
+  // Past the first comment, a label ("Validation Rules", "IsLabel") isn't a summary: ask for three words.
+  if (!s) for (const [i, ls] of blocks.entries()) { const t = flat(ls.filter((l) => !l.startsWith("@"))); if (t && !skip(t) && (i === 0 || t.split(" ").length >= 3)) { s = t; break; } }
+  s = first(s);
   if (s.length > 120) s = s.slice(0, 117).replace(/\s\S*$/, "") + "…";
   if (!s && model.framework === "next" && f.startsWith("app/")) {
     const route = "/" + f.slice(4).replace(/(^|\/)(page|route|layout)\.tsx?$/, "").replace(/\.(tsx?|mts)$/, "");
@@ -345,6 +1408,22 @@ for (const f of files) {
     }
     for (const m of text.matchAll(/\.from\(\s*["'](\w+)["']\s*\)/g)) if (tables.has(m[1])) addEdge(fid(f), tid(m[1]), "SQL");
   }
+  if (langOf(f) === "ex") { // Ecto: the schema module maps its table, code that names the module uses it
+    const ex = new Set(scanImports(f, text).local);
+    for (const t of tables.values()) if (t.ecto) {
+      const mine = t.exFiles.has(f);
+      if (mine || [...t.exFiles].some((x) => ex.has(x))) addEdge(fid(f), tid(t.name), mine ? "maps" : "Ecto");
+    }
+    for (const m of text.matchAll(/\bfrom\(?\s*\w+\s+in\s+"(\w+)"/g)) if (tables.has(m[1])) addEdge(fid(f), tid(m[1]), "Ecto");
+  }
+  if (langOf(f) === "js" || langOf(f) === "py" || langOf(f) === "ex") // raw SQL in strings: SELECT … FROM t, INSERT INTO t, UPDATE t, JOIN t
+    for (const m of text.matchAll(/\b(?:FROM|INTO|UPDATE|JOIN|TABLE)\s+["`]?(\w+)/g)) if (tables.has(m[1])) addEdge(fid(f), tid(m[1]), "SQL");
+  if (langOf(f) === "cs") // raw SQL in C# strings (Dapper, Npgsql): only the strings, so a comment that shows a query doesn't count
+    for (const s of (csInfo.get(f) || csWalk(text)).strings) for (const m of s.matchAll(/\b(?:FROM|INTO|UPDATE|JOIN|TABLE)\s+(?:[\["`]?\w+[\]"`]?\.)?[\["`]?(\w+)/g)) if (tables.has(m[1])) addEdge(fid(f), tid(m[1]), "SQL");
+  if (langOf(f) === "rs") { // SeaORM entities, and table names after a SQL keyword inside string literals (sqlx and friends)
+    for (const m of text.matchAll(/\btable_name\s*=\s*"(\w+)"/g)) if (tables.has(m[1])) addEdge(fid(f), tid(m[1]), "maps");
+    for (const s of rsStrip(text).matchAll(/"(?:\\.|[^"\\])*"/g)) for (const m of s[0].matchAll(/\b(?:from|join|into|update)\s+(?:\w+\.)?(\w+)/gi)) if (tables.has(m[1])) addEdge(fid(f), tid(m[1]), "SQL");
+  }
   if (langOf(f) === "jvm") {
     for (const t of tables.values()) if (t.entity && t.file === f) addEdge(fid(f), tid(t.name), "maps");
     for (const [r, name] of repoOf) if (new RegExp(`\\b${r}\\b`).test(text) && tables.get(name).file !== f) addEdge(fid(f), tid(name), "JPA");
@@ -368,7 +1447,7 @@ const noteFor = (f) => { for (const [k, v] of Object.entries(model.notes || {}))
 // (src/main/java) never count, generic names (index, page, route, __init__) keep their folder, and a prefix every top-level module shares
 // ("OrderService-") is dropped. The full path stays in the tooltip.
 const JVM_LAYOUT = /(^|\/)src\/(main|test)\/(java|kotlin|scala|groovy|resources)(?=\/)/;
-const GENERIC = /^(index|page|layout|route|loading|error|template|default|not-found|mod|main|__init__|__main__|package-info|\+page|\+layout|\+server)$/i;
+const GENERIC = /^(index|page|layout|route|loading|error|template|default|not-found|mod|main|doc|__init__|__main__|package-info|\+page|\+layout|\+server)$/i;
 const tops = [...new Set([...owner.keys()].filter((f) => f.includes("/")).map((f) => f.split("/")[0]))];
 let modPre = tops.length > 1 ? tops.reduce((a, b) => { let i = 0; while (i < a.length && a[i] === b[i]) i++; return a.slice(0, i); }) : "";
 modPre = modPre.slice(0, Math.max(modPre.search(/[-_.][^-_.]*$/) + 1, 0)); // cut back to a separator
@@ -466,7 +1545,7 @@ for (const x of externals) if (!usedExternal.has(x.id)) warnings.push(`outside s
 // 6b. History: the last N commits (first parent), each change placed on the map, arrows that appeared or went away,
 // and the diffs in a side file the page loads only when asked. Off with --no-history; --commits N, --since DATE.
 const argVal = (k) => { const i = args.indexOf(k); return i > -1 ? args[i + 1] : null; };
-const git = (a, input) => { const r = spawnSync("git", ["-C", repo, ...a], { input, maxBuffer: 1 << 30 }); return r.status === 0 ? r.stdout : null; };
+const git = (a, input) => { const r = spawnSync("git", ["--no-optional-locks", "-c", "core.quotepath=false", "-C", repo, ...a], { input, maxBuffer: 1 << 30 }); return r.status === 0 ? r.stdout : null; };
 let history = null;
 const diffs = {};
 if (!args.includes("--no-history") && git(["rev-parse", "--git-dir"])) {
@@ -502,16 +1581,18 @@ if (!args.includes("--no-history") && git(["rev-parse", "--git-dir"])) {
   commits.reverse(); // oldest first, left to right
   // Claude turns, recorded by the plugin's hook: each is a pair of working-tree snapshots kept under refs/atlas/turns/.
   // The log lives inside .git (never committed), since it holds what the person asked.
+  // Turned off ("turns": false in the model, or `git config atlas.turns false`): turns already recorded aren't shown.
+  const turnsOff = model.turns === false || git(["config", "--type=bool", "atlas.turns"])?.toString().trim() === "false";
   const turns = [];
   const turnLog = path.resolve(repo, git(["rev-parse", "--git-path", "atlas/turns.jsonl"])?.toString().trim() || ".git/atlas/turns.jsonl");
-  if (fs.existsSync(turnLog)) {
+  if (!turnsOff && fs.existsSync(turnLog)) {
     const sinceT = since ? Date.parse(since) : 0;
     const recs = fs.readFileSync(turnLog, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
       .filter((r) => r && r.a && r.b && Date.parse(r.t) >= sinceT).slice(-(+(argVal("--turns") || 200)));
     for (const r of recs) {
       const ra = `refs/atlas/turns/${r.id}/a`, rb = `refs/atlas/turns/${r.id}/b`;
       const out_ = git(["diff", "--numstat", "--summary", "-M", ra, rb]); if (out_ == null) continue;
-      const c = { h: "t-" + r.id, sh: r.id.slice(-6), a: r.agent === "Codex" ? "Codex" : "Claude", d: r.t, s: r.prompt || "(no prompt)", sess: r.session, ra, rb, files: [], out: 0, edges: { add: [], del: [] } };
+      const c = { h: "t-" + r.id, sh: r.id.slice(-6), a: r.agent || "Claude", d: r.t, s: r.prompt || "(no prompt)", sess: r.session, ra, rb, files: [], out: 0, edges: { add: [], del: [] } };
       Object.defineProperties(c, { base: { value: ra }, head: { value: rb }, turn: { value: true } });
       readChanges(c, out_.toString().split("\n"));
       if (c.files.length || c.out) turns.push(c);
@@ -519,8 +1600,10 @@ if (!args.includes("--no-history") && git(["rev-parse", "--git-dir"])) {
   }
   const all = [...commits, ...turns];
   // arrows before/after, for changed code files only, read in one batch through git cat-file
+  // Go resolves imports to whole packages. A single historical file cannot recover package membership.
+  const canDiffImports = p => langOf(p) !== "go" && !!importsOf[langOf(p)];
   const want = [];
-  for (const c of all) for (const f of c.files) if (importsOf[langOf(f.p)]) { want.push(`${c.head}:${f.p}`, `${c.base}:${f.from || f.p}`); }
+  for (const c of all) for (const f of c.files) if (canDiffImports(f.p)) { want.push(`${c.head}:${f.p}`, `${c.base}:${f.from || f.p}`); }
   const blobs = new Map();
   if (want.length) {
     const buf = git(["cat-file", "--batch"], want.join("\n") + "\n");
@@ -534,7 +1617,7 @@ if (!args.includes("--no-history") && git(["rev-parse", "--git-dir"])) {
   }
   const nodeOfPath = (p) => placeOf(p);
   for (const c of all) for (const f of c.files) {
-    if (!importsOf[langOf(f.p)]) continue;
+    if (!canDiffImports(f.p)) continue;
     const imp = (t, p) => (t == null ? new Set() : new Set(scanImports(p, t).local.map(nodeOfPath).filter(Boolean)));
     const after = imp(blobs.get(`${c.head}:${f.p}`), f.p), before = imp(blobs.get(`${c.base}:${f.from || f.p}`), f.from || f.p);
     const me = f.n;
@@ -545,7 +1628,7 @@ if (!args.includes("--no-history") && git(["rev-parse", "--git-dir"])) {
   let total = 0; const CAP_FILE = 30000, CAP_ALL = +(argVal("--diff-cap") || 3e6);
   if (!args.includes("--no-diffs")) for (const c of [...turns].reverse().concat([...commits].reverse())) {
     if (total > CAP_ALL || !c.files.length) continue;
-    const out_ = git(c.turn ? ["diff", "--no-color", "-U3", "-M", c.base, c.head] : ["show", "--format=", "--no-color", "-U3", "-M", "--diff-merges=first-parent", c.h]); if (!out_) continue;
+    const out_ = git(c.turn ? ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-U3", "-M", c.base, c.head] : ["show", "--format=", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-U3", "-M", "--diff-merges=first-parent", c.h]); if (!out_) continue;
     const onMap = new Set(c.files.map((f) => f.p)), per = {};
     for (const chunk of out_.toString().split(/^(?=diff --git )/m)) {
       const m = chunk.match(/^diff --git a\/(.+?) b\/(.+)$/m); if (!m || !onMap.has(m[2])) continue;
@@ -555,31 +1638,28 @@ if (!args.includes("--no-history") && git(["rev-parse", "--git-dir"])) {
     }
     diffs[c.h] = per;
   }
-  history = { repoPath: repo, diffs: Object.keys(diffs).length ? "diffs.json" : null, commits, turns };
+  // The diff card's editor link: "editorUrl" in the model, {path} = absolute file path, {line} = first changed line.
+  // "" (or false) hides the button. The absolute repo path goes in the page only when the template uses it.
+  // --share builds the copy that gets published: no editor link, so no local path in it.
+  const editorUrl = args.includes("--share") || model.editorUrl === false ? "" : typeof model.editorUrl === "string" ? model.editorUrl : "vscode://file/{path}:{line}";
+  history = { editorUrl, ...(editorUrl.includes("{path}") ? { repoPath: repo } : {}), diffs: Object.keys(diffs).length ? "diffs.json" : null, commits, turns };
 }
 
 // 6c. Source for "Ask Claude": a side file the page loads on the first question, then sends only the code under the
 // box asked about (see ASK limits in viewer.html). Limits: files over FILE_KB go as outlines only; once the total
 // passes --source-kb (default 3072), the least-connected files go as outlines only. Secret-looking values are masked
 // here and in diffs. Off with --no-source or "source": false in the model.
-const SECRET_RES = [
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-  /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}/g, /\bsk-[A-Za-z0-9_-]{20,}/g, /\bgh[pousr]_[A-Za-z0-9]{30,}/g,
-  /\bAKIA[0-9A-Z]{16}\b/g, /\bxox[abprs]-[A-Za-z0-9-]{10,}/g, /\bAIza[0-9A-Za-z_-]{35}\b/g,
-  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
-  /\b[a-z][a-z0-9+.-]*:\/\/[^\s:@\/"'`]+:[^\s@\/"'`]+@/gi,
-];
-const SECRET_KV = /((?<![a-z])(?:api[_-]?key|secret|token|passw(?:or)?d|private[_-]?key|client[_-]?secret|auth)[\w-]*["'`]?\s*[:=]\s*)(["'`])([^"'`\s]{8,})\2/gi;
-let masked = 0;
-function redact(t) {
-  for (const re of SECRET_RES) t = t.replace(re, () => (masked++, "[secret removed]"));
-  return t.replace(SECRET_KV, (m, k, q, v) => (/^(process\.env|import\.meta|\$\{)/.test(v) ? m : (masked++, `${k}${q}[secret removed]${q}`)));
-}
+const redact = makeRedactor();
 const DECL = {
-  go: /^(?:func|type|var|const)\s/,
   js: /^\s*(export\s+(default\s+)?)?(async\s+)?(function\*?|class|interface|type|enum|const|let)\s+[\w$]+|^\s*export\s+\{|^\s*(public|private|protected|static|async|get|set)?\s*[\w$]+\s*\([^)]*\)\s*[:{]/,
   jvm: /^\s*(@\w+|((public|private|protected|internal|static|final|abstract|open|data|override|suspend)\s+)*(class|interface|enum|record|object|fun|val|var|void|[A-Z][\w<>,\[\] ?]*)\s+\w+\s*[({=:<]?)/,
   py: /^\s*(async\s+)?(def|class)\s+\w+|^[A-Z_][A-Z0-9_]*\s*=/,
+  rs: /^\s*(pub(\([\w:\s]+\))?\s+)?((async|const|unsafe)\s+)*(fn|struct|enum|trait|impl|mod|type|static|const|macro_rules!)\b/,
+  cpp: /^\s*(#\s*define\s+\w+|(template\s*<.*>\s*)?(class|struct|union|namespace|enum(\s+class)?|using)\s+\w+|[\w~][\w:*&<>, ]*\([^)]*\)\s*(const\s*)?[{;:])/,
+  go: /^(func|type|var|const)\b/,
+  php: /^\s*((abstract|final|readonly)\s+)*(class|interface|trait|enum)\s+\w+|^\s*((public|protected|private|static|abstract|final)\s+)*function\s+&?\w+|^\s*namespace\s+[\w\\]+/,
+  cs: /^\s*(((public|private|protected|internal|static|sealed|abstract|partial|readonly|file|ref|unsafe)\s+)*(class|interface|struct|record|enum|delegate|namespace)\s+\w|((public|private|protected|internal|static|sealed|abstract|override|virtual|async|new|extern|unsafe|partial)\s+)+[\w<>\[\],.?() ]+\s+\w+\s*(<[^>]*>)?\s*\()/,
+  ex: /^\s*(defmodule|defprotocol|defimpl|defp?|defmacrop?|defguardp?|defdelegate|defstruct|defexception|schema|embedded_schema|attr|slot|use|@callback)\b/,
 };
 function outline(f, text) {
   const re = DECL[langOf(f)] || DECL.js;
@@ -601,10 +1681,25 @@ if (!args.includes("--no-source") && (localMode ? model.source === true : model.
   source = { files: source, full, outl, kb: Math.round(total / 1024) };
 }
 
+// 6d. Flows (/flow): pages that follow one path through the code. Each box a flow's code passes through gets the flow,
+// so the page can link to it, and a flow whose functions changed since it was built is marked out of date.
+let flows = [];
+try { flows = flowStatus(repo).filter((f) => !f.error); } catch (e) { warnings.push(`flows: ${e.message}`); }
+flows.forEach((f, i) => {
+  for (const p of f.files) {
+    let id = owner.has(p) ? fid(p) : null;
+    while (id && nodes.has(id) && id !== model.root.id) { const n = nodes.get(id); (n.flows ||= []).includes(i) || n.flows.push(i); id = n.parent; }
+  }
+});
+for (const f of flows) if (f.stale.length) warnings.push(`flow "${f.id}" is out of date: ${f.stale.length} function${f.stale.length > 1 ? "s" : ""} changed (run /flow ${f.id})`);
+
 // 7. The page, and an index of file -> group for tools that map changes onto the map.
 const data = {
-  name: model.name, theme: model.theme, view: model.view, local: localMode, generated: new Date().toISOString().slice(0, 10),
+  name: model.name, theme: model.theme, local: localMode, view: model.view, generated: new Date().toISOString().slice(0, 10),
   root: model.root.id, open: model.open || [], history, source: source ? "source.json" : null,
+  // the published atlas links to each flow's artifact; the local page to the flow's local page, which works offline
+  flows: flows.map((f) => ({ id: f.id, title: f.title, built: f.built, stale: f.stale.length,
+    url: localMode ? (f.built ? "flows/" + f.id + "/index.html" : null) : args.includes("--share") ? f.artifact : f.built ? path.relative(path.dirname(out), path.join(repo, ".atlas", "flows", f.id, "index.html")).split(path.sep).join("/") : f.artifact })),
   nodes: [...nodes.values()],
   edges: [...fileEdges.values()].map((e) => ({ s: e.s, t: e.t, w: e.w, l: [...e.labels] })),
 };
@@ -612,17 +1707,20 @@ let tpl = fs.readFileSync(path.join(here, "viewer.html"), "utf8")
   .replace("/*__FOLDERS__*/", () => [folderView, folderLayout].join("\n"));
 fs.mkdirSync(path.dirname(out), { recursive: true });
 if (localMode) {
-  tpl = tpl.replace(/^<link [^>]*href="https:\/\/fonts\.googleapis\.com[^"]*"[^>]*>\n/gm, "")
-    .replace("https://cdn.jsdelivr.net/npm/elkjs@0.9.3/lib/elk.bundled.js", "elk.js");
-  const elkDir = path.join(here, "vendor", "elkjs");
-  const license = fs.readFileSync(path.join(elkDir, "LICENSE.md"), "utf8");
-  const code = gunzipSync(fs.readFileSync(path.join(elkDir, "elk.bundled.js.gz")));
-  const notice = `/*! elkjs 0.9.3, source: https://github.com/kieler/elkjs/tree/0.9.3\n${license}\n*/\n`;
-  fs.writeFileSync(path.join(path.dirname(out), "elk.js"), Buffer.concat([Buffer.from(notice), code]));
+  tpl = localPage(tpl);
+  // A staged Codex build publishes its page in modelDir after validation.
+  installLayout(args.includes("--staged") ? modelDir : path.dirname(out));
 }
 fs.writeFileSync(out, tpl.replace("/*__TITLE__*/", () => `${model.name.replace(/</g, "&lt;")} atlas`).replace("/*__DATA__*/null", () => JSON.stringify(data).replace(/</g, "\\u003c")));
+// Opt this clone in to the turn hook. The marker lives in .git, which a clone never copies, so a repo that ships its
+// own .atlas/model.json isn't recorded or rebuilt until someone here builds it on purpose. The hook's rebuilds set
+// ATLAS_HOOK and don't count.
+if (!process.env.ATLAS_HOOK && !localMode) {
+  const mark = git(["rev-parse", "--git-path", "atlas/enabled"])?.toString().trim();
+  if (mark) try { const f = path.resolve(repo, mark); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, path.resolve(modelPath) + "\n"); } catch {}
+}
 if (history?.diffs) fs.writeFileSync(path.join(path.dirname(out), "diffs.json"), JSON.stringify(diffs, (k, v) => (typeof v === "string" ? redact(v) : v)));
-else fs.rmSync(path.join(path.dirname(out), "diffs.json"), { force: true });
+else if (localMode) fs.rmSync(path.join(path.dirname(out), "diffs.json"), { force: true });
 if (source) fs.writeFileSync(path.join(path.dirname(out), "source.json"), JSON.stringify(source.files));
 else fs.rmSync(path.join(path.dirname(out), "source.json"), { force: true });
 fs.writeFileSync(path.join(path.dirname(out), "index.json"), JSON.stringify(Object.fromEntries([...owner].sort()), null, 0));
@@ -636,11 +1734,11 @@ console.log(`${files.length} files (${tables.size ? tables.size + " tables, " : 
 if (unowned.length) console.log("unplaced:\n  " + unowned.join("\n  "));
 if (bare.length) console.log(`no summary (add to "notes"): ${bare.length}\n  ` + bare.join("\n  "));
 if (warnings.length) console.log("warnings:\n  " + warnings.join("\n  "));
-if (history) { const ch = history.commits; console.log(`history: ${ch.length} commits${ch.length ? ` (${ch[0].d.slice(0, 10)} → ${ch[ch.length - 1].d.slice(0, 10)})` : ""}, ${ch.reduce((a, c) => a + c.files.length, 0)} file changes on the map, ${ch.reduce((a, c) => a + c.edges.add.length + c.edges.del.length, 0)} arrow changes, ${history.turns.length} turns, diffs ${history.diffs ? Math.round(fs.statSync(path.join(path.dirname(out), "diffs.json")).size / 1024) + " KB" : "off"}`); }
-console.log(source ? `source for Ask: ${source.full} files in full, ${source.outl} as outlines, ${source.kb} KB${masked ? `, ${masked} secret-looking values masked` : ""}` : "source for Ask: off");
+if (history) { const ch = history.commits; console.log(`history: ${ch.length} commits${ch.length ? ` (${ch[0].d.slice(0, 10)} → ${ch[ch.length - 1].d.slice(0, 10)})` : ""}, ${ch.reduce((a, c) => a + c.files.length, 0)} file changes on the map, ${ch.reduce((a, c) => a + c.edges.add.length + c.edges.del.length, 0)} arrow changes, ${history.turns.length} agent turns, diffs ${history.diffs ? Math.round(fs.statSync(path.join(path.dirname(out), "diffs.json")).size / 1024) + " KB" : "off"}`); }
+console.log(source ? `source for Ask: ${source.full} files in full, ${source.outl} as outlines, ${source.kb} KB${redact.count ? `, ${redact.count} secret-looking values masked` : ""}` : "source for Ask: off");
 if (args.includes("--summary")) {
   // connections between groups (files rolled up), strongest first: the check that the grouping tells a true story
-  const g = (id) => { let n = nodes.get(id); while (n.kind === "file" || n.kind === "package") n = nodes.get(n.parent); return n.id; };
+  const g = (id) => { let n = nodes.get(id); while (n.kind === "file") n = nodes.get(n.parent); return n.id; };
   const agg = new Map();
   for (const e of fileEdges.values()) { const a = g(e.s), b = g(e.t); if (a !== b) agg.set(a + " -> " + b, (agg.get(a + " -> " + b) || 0) + e.w); }
   console.log("connections:\n  " + [...agg].sort((x, y) => y[1] - x[1]).slice(0, 40).map(([k, w]) => `${k}  ${w}`).join("\n  "));
